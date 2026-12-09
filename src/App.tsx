@@ -5,6 +5,7 @@ import { BulkActionBar } from './components/BulkActionBar.tsx';
 import { CatalogCard } from './components/CatalogCard.tsx';
 import { Pagination } from './components/Pagination.tsx';
 import { Toast, type ToastItem } from './components/Toast.tsx';
+import { apiUrl } from './lib/api.ts';
 import {
   getTelegramInitData,
   getTelegramWebApp,
@@ -107,7 +108,7 @@ export default function App() {
         params.set('q', query);
       }
 
-      const resp = await fetch(`/api/posts?${params.toString()}`);
+      const resp = await fetch(apiUrl(`/api/posts?${params.toString()}`));
       if (!resp.ok) {
         throw new Error('Could not load catalog');
       }
@@ -215,7 +216,7 @@ export default function App() {
 
       try {
         const initData = getTelegramInitData();
-        const resp = await fetch('/api/deliver', {
+        const resp = await fetch(apiUrl('/api/deliver'), {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -263,7 +264,7 @@ export default function App() {
     setBulkSending(true);
     try {
       const initData = getTelegramInitData();
-      const resp = await fetch('/api/deliver/bulk', {
+      const resp = await fetch(apiUrl('/api/deliver/bulk'), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',

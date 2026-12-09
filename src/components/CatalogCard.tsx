@@ -1,5 +1,6 @@
 import { Check, Film, Loader2, Send } from 'lucide-react';
 import { useState } from 'react';
+import { resolveMediaUrl } from '../lib/api.ts';
 import type { CatalogPost } from '../shared/types.ts';
 
 interface CatalogCardProps {
@@ -26,6 +27,7 @@ export function CatalogCard({
   onGetPost,
 }: CatalogCardProps) {
   const [imgError, setImgError] = useState(false);
+  const resolvedThumbUrl = resolveMediaUrl(post.thumbnailUrl);
   const isSelected = selectedIndex >= 0;
   const dimmedByLimit = selectionMode && atLimit && !isSelected;
 
@@ -49,9 +51,9 @@ export function CatalogCard({
     >
       {/* 16:9 Thumbnail */}
       <div className="relative aspect-video w-full overflow-hidden bg-slate-900 dark:bg-zinc-950">
-        {post.thumbnailUrl && !imgError ? (
+        {resolvedThumbUrl && !imgError ? (
           <img
-            src={post.thumbnailUrl}
+            src={resolvedThumbUrl}
             alt={post.title}
             loading="lazy"
             referrerPolicy="no-referrer"

@@ -180,6 +180,52 @@ async function createApp() {
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '1mb' }));
 
+  // CORS for split frontend hosting (e.g. Cloudflare Pages catalog calling this bot API server)
+  const rawCorsOrigins = (process.env.CORS_ORIGINS || '*').trim();
+  const allowAllOrigins = rawCorsOrigins === '*' || rawCorsOrigins.toLowerCase() === 'none';
+  const allowedOriginSet = new Set<string>();
+  if (!allowAllOrigins) {
+    for (const entry of rawCorsOrigins.split(',')) {
+      const cleaned = entry.trim().replace(/\/$/, '');
+      if (cleaned) allowedOriginSet.add(cleaned);
+    }
+    const configuredAppUrl = (process.env.APP_URL || 'none').trim();
+    if (configuredAppUrl && configuredAppUrl.startsWith('https://')) {
+      try {
+        allowedOriginSet.add(new URL(configuredAppUrl).origin);
+      } catch {
+        // Ignore invalid APP_URL
+      }
+    }
+  }
+
+  app.use('/api', (req: Request, res: Response, next) => {
+    // Webhook is server-to-server from Telegram; skip browser CORS headers
+    if (req.path === '/telegram/webhook') {
+      next();
+      return;
+    }
+
+    const origin = req.headers.origin;
+    if (allowAllOrigins) {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+    } else if (origin && allowedOriginSet.has(origin)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+    }
+
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Telegram-Init-Data');
+    res.setHeader('Access-Control-Max-Age', '86400');
+
+    if (req.method === 'OPTIONS') {
+      res.sendStatus(204);
+      return;
+    }
+
+    next();
+  });
+
   // 1. Public Catalog API (paginated + search)
   app.get('/api/posts', async (req: Request, res: Response) => {
     try {
@@ -291,6 +337,7 @@ async function createApp() {
 
       res.setHeader('Content-Type', detectedType);
       res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
       res.setHeader('Cache-Control', 'public, max-age=86400');
       res.send(buffer);
     } catch (error) {
