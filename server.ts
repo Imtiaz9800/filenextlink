@@ -1,0 +1,590 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import dotenv from 'dotenv';
+import express, { type Request, type Response } from 'express';
+import {
+  createBulkBatch,
+  ensureSchema,
+  getPostById,
+  getPostsByIds,
+  getSetting,
+  hasNeonDatabase,
+  isUserBanned,
+  listPosts,
+  reparseAllPostTitles,
+  setSetting,
+  toCatalogPost,
+  upsertBotUser,
+} from './src/server/db.ts';
+import { extractCleanTitle } from './src/server/postParser.ts';
+import {
+  deliverPostsToTelegramUser,
+  processTelegramUpdate,
+  setBotRuntimeUsername,
+  startAutoDeleteSweeper,
+} from './src/server/bot.ts';
+import {
+  type TelegramUpdate,
+  deleteWebhook,
+  getBotToken,
+  getFilePath,
+  getMe,
+  getUpdates,
+  getWebhookSecret,
+  setChatMenuButton,
+  setMyCommands,
+  setWebhook,
+  verifyTelegramInitData,
+} from './src/server/telegramApi.ts';
+import {
+  type DeliverResponse,
+  MAX_BULK_SELECTION,
+  type PaginatedPostsResponse,
+} from './src/shared/types.ts';
+
+dotenv.config();
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number.parseInt(process.env.PORT || '3000', 10);
+const isProduction = process.env.NODE_ENV === 'production';
+
+// Short-lived cache of Telegram file_id -> file_path
+const thumbPathCache = new Map<string, { filePath: string; expiresAt: number }>();
+
+function parseOptionalBotUsername(raw: string): string | null {
+  const clean = raw.trim().replace(/^@/, '');
+  if (!clean || clean.toLowerCase() === 'auto' || clean.toLowerCase() === 'none') {
+    return null;
+  }
+  return clean;
+}
+
+let resolvedBotUsername: string | null = parseOptionalBotUsername(
+  process.env.BOT_USERNAME || 'auto',
+);
+if (resolvedBotUsername) {
+  setBotRuntimeUsername(resolvedBotUsername);
+}
+
+function timingSafeStringEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+let pollingActive = false;
+
+function resolveOptionalWebhookUrl(): string | null {
+  const explicitWebhook = (process.env.WEBHOOK_URL || 'none').trim();
+  if (explicitWebhook && explicitWebhook.toLowerCase() !== 'none') {
+    try {
+      const parsed = new URL(explicitWebhook);
+      if (parsed.protocol === 'https:') {
+        return parsed.toString();
+      }
+      console.warn('Ignoring WEBHOOK_URL because it must use https://');
+    } catch {
+      console.warn('Ignoring invalid WEBHOOK_URL');
+    }
+  }
+
+  const botMode = (process.env.BOT_MODE || 'polling').trim().toLowerCase();
+  const appUrl = (process.env.APP_URL || 'none').trim();
+  if (botMode === 'webhook' && appUrl && appUrl.startsWith('https://')) {
+    return `${appUrl.replace(/\/$/, '')}/api/telegram/webhook`;
+  }
+
+  return null;
+}
+
+async function initTelegramTransport(): Promise<void> {
+  const token = getBotToken();
+  if (!token) {
+    return;
+  }
+
+  try {
+    const me = await getMe();
+    if (me.username) {
+      resolvedBotUsername = me.username;
+      setBotRuntimeUsername(me.username);
+    }
+
+    await setMyCommands([
+      { command: 'start', description: 'Open catalog or start bot' },
+      { command: 'search', description: 'Search posts by title' },
+      { command: 'recent', description: 'Browse recent posts' },
+      { command: 'admin', description: 'Admin control panel' },
+    ]).catch(() => {});
+
+    const appUrl = (process.env.APP_URL || 'none').trim();
+    if (appUrl && appUrl.startsWith('https://')) {
+      const cleanUrl = appUrl.replace(/\/$/, '');
+      await setChatMenuButton(cleanUrl).catch(() => {});
+    }
+
+    const webhookUrl = resolveOptionalWebhookUrl();
+    if (webhookUrl) {
+      pollingActive = false;
+      await setWebhook(webhookUrl, getWebhookSecret());
+      console.log(`Telegram bot running in webhook mode at ${webhookUrl}`);
+      return;
+    }
+
+    // Default: Long Polling
+    await deleteWebhook().catch(() => {});
+    if (!pollingActive) {
+      pollingActive = true;
+      console.log('Telegram bot started in long-polling mode.');
+      void startPollingLoop();
+    }
+  } catch (err) {
+    console.error('Telegram bot startup warning:', err);
+  }
+}
+
+async function startPollingLoop(): Promise<void> {
+  let offset = 0;
+  while (pollingActive && getBotToken()) {
+    try {
+      const updates = await getUpdates(offset, 25);
+      for (const update of updates) {
+        offset = update.update_id + 1;
+        await processTelegramUpdate(update);
+      }
+    } catch (err) {
+      console.error('Telegram polling error:', err);
+      await new Promise((r) => setTimeout(r, 3000));
+    }
+  }
+}
+
+let stopAutoDeleteSweeper: (() => void) | null = null;
+
+process.once('SIGINT', () => {
+  pollingActive = false;
+  stopAutoDeleteSweeper?.();
+});
+process.once('SIGTERM', () => {
+  pollingActive = false;
+  stopAutoDeleteSweeper?.();
+});
+
+async function createApp() {
+  const app = express();
+  app.set('trust proxy', 1);
+  app.use(express.json({ limit: '1mb' }));
+
+  // 1. Public Catalog API (paginated + search)
+  app.get('/api/posts', async (req: Request, res: Response) => {
+    try {
+      const q = typeof req.query.q === 'string' ? req.query.q.slice(0, 120) : '';
+      const page = Number.parseInt(String(req.query.page || '1'), 10) || 1;
+      const limit = Number.parseInt(String(req.query.limit || '24'), 10) || 24;
+
+      const result = await listPosts({ query: q, page, limit });
+      const payload: PaginatedPostsResponse = {
+        items: result.items.map(toCatalogPost),
+        page: result.page,
+        limit: result.limit,
+        total: result.total,
+        hasMore: result.page * result.limit < result.total,
+        botUsername: resolvedBotUsername,
+      };
+      res.json(payload);
+    } catch (error) {
+      console.error('GET /api/posts error:', error);
+      res.status(500).json({ error: 'Unable to load catalog.' });
+    }
+  });
+
+  // 2. Secure Telegram Thumbnail Proxy (hides BOT_TOKEN from client, strict fileId validation)
+  app.get('/api/thumb/:fileId', async (req: Request, res: Response) => {
+    const fileId = String(req.params.fileId || '');
+    if (!/^[A-Za-z0-9_-]{10,200}$/.test(fileId)) {
+      res.status(400).send('Invalid file id');
+      return;
+    }
+
+    const token = getBotToken();
+    if (!token) {
+      res.status(404).send('Not available');
+      return;
+    }
+
+    try {
+      const now = Date.now();
+      let cached = thumbPathCache.get(fileId);
+      if (!cached || cached.expiresAt < now) {
+        const filePath = await getFilePath(fileId);
+        if (!filePath || filePath.includes('..')) {
+          res.status(404).send('Thumbnail not found');
+          return;
+        }
+        cached = { filePath, expiresAt: now + 45 * 60_000 };
+        thumbPathCache.set(fileId, cached);
+        if (thumbPathCache.size > 1000) {
+          const oldest = thumbPathCache.keys().next().value;
+          if (oldest) thumbPathCache.delete(oldest);
+        }
+      }
+
+      const fileResp = await fetch(
+        `https://api.telegram.org/file/bot${token}/${cached.filePath}`,
+      );
+      if (!fileResp.ok) {
+        thumbPathCache.delete(fileId);
+        res.status(404).send('Thumbnail unavailable');
+        return;
+      }
+
+      const buffer = Buffer.from(await fileResp.arrayBuffer());
+      const headerType = (fileResp.headers.get('content-type') || '').toLowerCase();
+
+      let detectedType: string | null = null;
+      if (buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
+        detectedType = 'image/jpeg';
+      } else if (
+        buffer.length >= 4 &&
+        buffer[0] === 0x89 &&
+        buffer[1] === 0x50 &&
+        buffer[2] === 0x4e &&
+        buffer[3] === 0x47
+      ) {
+        detectedType = 'image/png';
+      } else if (
+        buffer.length >= 12 &&
+        buffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
+        buffer.subarray(8, 12).toString('ascii') === 'WEBP'
+      ) {
+        detectedType = 'image/webp';
+      } else if (
+        buffer.length >= 6 &&
+        (buffer.subarray(0, 6).toString('ascii') === 'GIF87a' ||
+          buffer.subarray(0, 6).toString('ascii') === 'GIF89a')
+      ) {
+        detectedType = 'image/gif';
+      } else if (headerType.startsWith('image/')) {
+        detectedType = headerType.split(';')[0].trim();
+      } else {
+        const lowerPath = cached.filePath.toLowerCase();
+        if (lowerPath.endsWith('.jpg') || lowerPath.endsWith('.jpeg')) {
+          detectedType = 'image/jpeg';
+        } else if (lowerPath.endsWith('.png')) {
+          detectedType = 'image/png';
+        } else if (lowerPath.endsWith('.webp')) {
+          detectedType = 'image/webp';
+        } else if (lowerPath.endsWith('.gif')) {
+          detectedType = 'image/gif';
+        }
+      }
+
+      if (!detectedType) {
+        res.status(415).send('Unsupported media');
+        return;
+      }
+
+      res.setHeader('Content-Type', detectedType);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      res.send(buffer);
+    } catch (error) {
+      console.error('Thumbnail proxy error:', error);
+      res.status(502).send('Thumbnail fetch failed');
+    }
+  });
+
+  async function ensureBotUsername(): Promise<string | null> {
+    if (resolvedBotUsername) return resolvedBotUsername;
+    if (!getBotToken()) return null;
+    try {
+      const me = await getMe();
+      if (me.username) {
+        resolvedBotUsername = me.username;
+        setBotRuntimeUsername(me.username);
+      }
+    } catch {
+      // Ignore transient lookup failure
+    }
+    return resolvedBotUsername;
+  }
+
+  // 3. Single Post Delivery to User's Telegram Chat
+  app.post('/api/deliver', async (req: Request, res: Response) => {
+    try {
+      const postId = Number(req.body?.postId);
+      if (!Number.isInteger(postId) || postId <= 0) {
+        res.status(400).json({ error: 'Invalid postId' });
+        return;
+      }
+
+      const post = await getPostById(postId);
+      if (!post) {
+        res.status(404).json({ error: 'Post not found' });
+        return;
+      }
+
+      const initDataRaw =
+        String(req.headers['x-telegram-init-data'] || '').trim() ||
+        (typeof req.body?.initData === 'string' ? req.body.initData.trim() : '');
+      const verified = verifyTelegramInitData(initDataRaw);
+      const botUsername = await ensureBotUsername();
+
+      if (verified) {
+        await upsertBotUser(verified.user);
+        if (await isUserBanned(verified.user.id)) {
+          res.status(403).json({ error: 'Your account is restricted.' });
+          return;
+        }
+
+        const result = await deliverPostsToTelegramUser(
+          verified.user.id,
+          [post.id],
+          'miniapp',
+        );
+        if (result.delivered > 0) {
+          const payload: DeliverResponse = {
+            ok: true,
+            deliveredCount: result.delivered,
+            failedCount: result.failed,
+            mode: 'telegram',
+            message: 'Sent to your Telegram chat',
+          };
+          res.json(payload);
+          return;
+        }
+
+        // User may not have pressed Start in the bot yet -> provide one-tap deep link
+        if (botUsername) {
+          const deepLink = `https://t.me/${encodeURIComponent(botUsername)}?start=post_${post.id}`;
+          const payload: DeliverResponse = {
+            ok: true,
+            deliveredCount: 1,
+            deepLink,
+            mode: 'deeplink',
+            message: 'Tap Open in Telegram to start the bot and receive this post',
+          };
+          res.json(payload);
+          return;
+        }
+
+        res.status(422).json({
+          ok: false,
+          deliveredCount: 0,
+          failedCount: 1,
+          mode: 'telegram',
+          message: 'Open the bot and press Start first, then try again.',
+        } satisfies DeliverResponse);
+        return;
+      }
+
+      // Opened outside Telegram Mini App -> generate deep link if bot username is configured
+      if (botUsername) {
+        const deepLink = `https://t.me/${encodeURIComponent(botUsername)}?start=post_${post.id}`;
+        const payload: DeliverResponse = {
+          ok: true,
+          deliveredCount: 1,
+          deepLink,
+          mode: 'deeplink',
+          message: 'Open in Telegram to receive this post',
+        };
+        res.json(payload);
+        return;
+      }
+
+      // Preview mode when BOT_TOKEN / BOT_USERNAME is not configured yet
+      const payload: DeliverResponse = {
+        ok: true,
+        deliveredCount: 1,
+        mode: 'preview',
+        message: `"${post.title}" queued for Telegram delivery`,
+      };
+      res.json(payload);
+    } catch (error) {
+      console.error('POST /api/deliver error:', error);
+      res.status(500).json({ error: 'Delivery failed. Please try again.' });
+    }
+  });
+
+  // 4. Bulk Delivery (up to 20 posts) to User's Telegram Chat
+  app.post('/api/deliver/bulk', async (req: Request, res: Response) => {
+    try {
+      const rawIds = req.body?.postIds;
+      if (!Array.isArray(rawIds) || rawIds.length === 0) {
+        res.status(400).json({ error: 'Select at least 1 post.' });
+        return;
+      }
+      if (rawIds.length > MAX_BULK_SELECTION) {
+        res.status(400).json({
+          error: `Maximum ${MAX_BULK_SELECTION} posts allowed per batch.`,
+        });
+        return;
+      }
+
+      const postIds = Array.from(
+        new Set(
+          rawIds
+            .map((v) => Number(v))
+            .filter((n) => Number.isInteger(n) && n > 0),
+        ),
+      ).slice(0, MAX_BULK_SELECTION);
+
+      if (postIds.length === 0) {
+        res.status(400).json({ error: 'No valid post IDs provided.' });
+        return;
+      }
+
+      const posts = await getPostsByIds(postIds);
+      if (posts.length === 0) {
+        res.status(404).json({ error: 'Selected posts were not found.' });
+        return;
+      }
+
+      const initDataRaw =
+        String(req.headers['x-telegram-init-data'] || '').trim() ||
+        (typeof req.body?.initData === 'string' ? req.body.initData.trim() : '');
+      const verified = verifyTelegramInitData(initDataRaw);
+      const botUsername = await ensureBotUsername();
+
+      if (verified) {
+        await upsertBotUser(verified.user);
+        if (await isUserBanned(verified.user.id)) {
+          res.status(403).json({ error: 'Your account is restricted.' });
+          return;
+        }
+
+        const result = await deliverPostsToTelegramUser(
+          verified.user.id,
+          posts.map((p) => p.id),
+          'miniapp',
+        );
+        if (result.delivered > 0) {
+          const payload: DeliverResponse = {
+            ok: true,
+            deliveredCount: result.delivered,
+            failedCount: result.failed,
+            mode: 'telegram',
+            message: `Sent ${result.delivered} post${result.delivered === 1 ? '' : 's'} to your Telegram chat`,
+          };
+          res.json(payload);
+          return;
+        }
+
+        if (botUsername) {
+          const batchToken = await createBulkBatch(posts.map((p) => p.id));
+          const deepLink = `https://t.me/${encodeURIComponent(botUsername)}?start=batch_${batchToken}`;
+          const payload: DeliverResponse = {
+            ok: true,
+            deliveredCount: posts.length,
+            deepLink,
+            mode: 'deeplink',
+            message: `Tap Open in Telegram to receive ${posts.length} post${posts.length === 1 ? '' : 's'}`,
+          };
+          res.json(payload);
+          return;
+        }
+
+        res.status(422).json({
+          ok: false,
+          deliveredCount: 0,
+          failedCount: posts.length,
+          mode: 'telegram',
+          message: 'Open the bot and press Start first, then try again.',
+        } satisfies DeliverResponse);
+        return;
+      }
+
+      if (botUsername) {
+        const batchToken = await createBulkBatch(posts.map((p) => p.id));
+        const deepLink = `https://t.me/${encodeURIComponent(botUsername)}?start=batch_${batchToken}`;
+        const payload: DeliverResponse = {
+          ok: true,
+          deliveredCount: posts.length,
+          deepLink,
+          mode: 'deeplink',
+          message: `Open in Telegram to receive ${posts.length} post${posts.length === 1 ? '' : 's'}`,
+        };
+        res.json(payload);
+        return;
+      }
+
+      const payload: DeliverResponse = {
+        ok: true,
+        deliveredCount: posts.length,
+        mode: 'preview',
+        message: `${posts.length} post${posts.length === 1 ? '' : 's'} queued for Telegram delivery`,
+      };
+      res.json(payload);
+    } catch (error) {
+      console.error('POST /api/deliver/bulk error:', error);
+      res.status(500).json({ error: 'Bulk delivery failed. Please try again.' });
+    }
+  });
+
+  // 5. Telegram Webhook Endpoint (verified with secret header)
+  app.post('/api/telegram/webhook', async (req: Request, res: Response) => {
+    const incomingSecret = String(
+      req.headers['x-telegram-bot-api-secret-token'] || '',
+    );
+    const expectedSecret = getWebhookSecret();
+
+    if (!incomingSecret || !timingSafeStringEqual(incomingSecret, expectedSecret)) {
+      res.status(401).json({ error: 'Unauthorized webhook' });
+      return;
+    }
+
+    // Respond 200 immediately so Telegram doesn't retry while indexing/delivering
+    res.sendStatus(200);
+
+    const update = req.body as TelegramUpdate;
+    if (update && typeof update.update_id === 'number') {
+      void processTelegramUpdate(update);
+    }
+  });
+
+  const distPath = path.resolve(__dirname, 'dist');
+  const distIndexPath = path.join(distPath, 'index.html');
+  const isDevLifecycle = process.env.npm_lifecycle_event === 'dev';
+  const serveBuiltAssets = isProduction || (!isDevLifecycle && fs.existsSync(distIndexPath));
+
+  if (serveBuiltAssets) {
+    app.use(express.static(distPath));
+    app.get('*', (_req, res) => {
+      res.sendFile(distIndexPath);
+    });
+  } else {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Filenext server listening on http://0.0.0.0:${PORT}`);
+    if (hasNeonDatabase()) {
+      void ensureSchema()
+        .then(async () => {
+          const migrated = await getSetting('title_parser_v2_migrated');
+          if (migrated !== 'true') {
+            const res = await reparseAllPostTitles(extractCleanTitle);
+            await setSetting('title_parser_v2_migrated', 'true');
+            console.log(`Reparsed ${res.updated}/${res.total} post titles.`);
+          }
+        })
+        .catch((err) => {
+          console.error('Neon schema init deferred error:', err);
+        });
+    }
+    void initTelegramTransport();
+    stopAutoDeleteSweeper = startAutoDeleteSweeper();
+  });
+}
+
+void createApp();

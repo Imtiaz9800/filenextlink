@@ -1,0 +1,6 @@
+{
+  "name": "ClipVault",
+  "description": "Telegram channel video catalog Mini App and sessionless DB-channel indexing bot powered by Neon PostgreSQL.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
