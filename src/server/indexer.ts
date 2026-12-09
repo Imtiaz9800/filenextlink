@@ -19,6 +19,8 @@ export interface IndexJobState {
   sourceChatId: string;
   sourceTitle: string;
   dbChannelId: string;
+  categoryId: number | null;
+  categoryName: string | null;
   adminChatId: number;
   statusMessageId: number;
   startId: number;
@@ -57,6 +59,7 @@ function formatProgress(job: IndexJobState, heading: string): string {
 
   return [
     `<b>${escapeHtml(heading)}</b>`,
+    job.categoryName ? `Category: <b>${escapeHtml(job.categoryName)}</b>` : '',
     `Source: <code>${escapeHtml(job.sourceTitle)}</code>`,
     `Range: <code>${job.startId}</code> → <code>${job.endId}</code> (${pct}%)`,
     '',
@@ -65,7 +68,9 @@ function formatProgress(job: IndexJobState, heading: string): string {
     `Skipped empty/deleted: <b>${job.skipped}</b>`,
     `Errors: <b>${job.errors}</b>`,
     `Elapsed: <code>${elapsedSec}s</code>`,
-  ].join('\n');
+  ]
+    .filter((line, idx, arr) => line !== '' || (idx > 0 && arr[idx - 1] !== ''))
+    .join('\n');
 }
 
 export async function startSessionlessIndexJob(params: {
@@ -75,6 +80,8 @@ export async function startSessionlessIndexJob(params: {
   adminChatId: number;
   startId: number;
   endId: number;
+  categoryId?: number | null;
+  categoryName?: string | null;
 }): Promise<{ ok: boolean; message: string }> {
   if (activeJob?.running) {
     return {
@@ -91,7 +98,9 @@ export async function startSessionlessIndexJob(params: {
 
   const initialMsg = await sendMessage(
     params.adminChatId,
-    `<b>Starting sessionless index...</b>\nRange: <code>${startId}</code> → <code>${endId}</code>`,
+    `<b>Starting sessionless index...</b>${
+      params.categoryName ? `\nCategory: <b>${escapeHtml(params.categoryName)}</b>` : ''
+    }\nRange: <code>${startId}</code> → <code>${endId}</code>`,
     {
       reply_markup: {
         inline_keyboard: [[{ text: 'Stop Indexing', callback_data: 'admin:stopindex' }]],
@@ -103,6 +112,8 @@ export async function startSessionlessIndexJob(params: {
     sourceChatId: params.sourceChatId,
     sourceTitle: params.sourceTitle,
     dbChannelId: params.dbChannelId,
+    categoryId: params.categoryId ?? null,
+    categoryName: params.categoryName ?? null,
     adminChatId: params.adminChatId,
     statusMessageId: initialMsg.message_id,
     startId,
@@ -165,6 +176,7 @@ async function runIndexLoop(job: IndexJobState): Promise<void> {
               sourceMessageId: msgId,
               dbChatId: job.dbChannelId,
               dbMessageId: forwarded.message_id,
+              categoryId: job.categoryId,
             });
             if (result.inserted) {
               job.indexed += 1;

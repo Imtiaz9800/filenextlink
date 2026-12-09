@@ -1,6 +1,13 @@
 import crypto from 'node:crypto';
 import { Pool } from 'pg';
-import type { BotStats, CatalogPost, DbPostRecord } from '../shared/types.ts';
+import type {
+  BotStats,
+  CatalogCategory,
+  CatalogPost,
+  DbCategoryRecord,
+  DbForceSubChannel,
+  DbPostRecord,
+} from '../shared/types.ts';
 
 declare global {
   var _neonPool: Pool | undefined;
@@ -61,6 +68,8 @@ function createPreviewPosts(): DbPostRecord[] {
 }
 
 let previewPosts: DbPostRecord[] = createPreviewPosts();
+let previewCategories: DbCategoryRecord[] = [];
+let previewForceSubChannels: DbForceSubChannel[] = [];
 const previewSettings = new Map<string, string>();
 const previewBatches = new Map<string, { postIds: number[]; expiresAt: number }>();
 
@@ -99,6 +108,13 @@ export async function ensureSchema(): Promise<void> {
   if (!schemaReadyPromise) {
     schemaReadyPromise = (async () => {
       await pool.query(`
+        CREATE TABLE IF NOT EXISTS categories (
+          id SERIAL PRIMARY KEY,
+          name TEXT NOT NULL UNIQUE,
+          source_chat_id BIGINT UNIQUE,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+
         CREATE TABLE IF NOT EXISTS posts (
           id SERIAL PRIMARY KEY,
           title TEXT NOT NULL,
@@ -110,14 +126,20 @@ export async function ensureSchema(): Promise<void> {
           source_message_id BIGINT,
           db_chat_id BIGINT NOT NULL,
           db_message_id BIGINT NOT NULL,
+          category_id INTEGER REFERENCES categories(id) ON DELETE SET NULL,
           deliver_count INTEGER NOT NULL DEFAULT 0,
           created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
           UNIQUE (source_chat_id, source_message_id),
           UNIQUE (db_chat_id, db_message_id)
         );
 
+        ALTER TABLE posts
+          ADD COLUMN IF NOT EXISTS category_id INTEGER REFERENCES categories(id) ON DELETE SET NULL;
+
         CREATE INDEX IF NOT EXISTS idx_posts_title_lower ON posts (LOWER(title));
         CREATE INDEX IF NOT EXISTS idx_posts_created_at ON posts (created_at DESC, id DESC);
+        CREATE INDEX IF NOT EXISTS idx_posts_category_id ON posts (category_id);
+        CREATE INDEX IF NOT EXISTS idx_posts_source_chat_id ON posts (source_chat_id);
 
         CREATE TABLE IF NOT EXISTS bot_users (
           telegram_id BIGINT PRIMARY KEY,
@@ -161,6 +183,14 @@ export async function ensureSchema(): Promise<void> {
         );
 
         CREATE INDEX IF NOT EXISTS idx_scheduled_deletes_due ON scheduled_deletes (delete_at);
+
+        CREATE TABLE IF NOT EXISTS force_sub_channels (
+          id SERIAL PRIMARY KEY,
+          chat_id BIGINT NOT NULL UNIQUE,
+          title TEXT NOT NULL DEFAULT 'Channel',
+          invite_link TEXT,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
       `);
     })().catch((err) => {
       schemaReadyPromise = null;
@@ -168,6 +198,14 @@ export async function ensureSchema(): Promise<void> {
     });
   }
   await schemaReadyPromise;
+}
+
+export function toCatalogCategory(row: DbCategoryRecord): CatalogCategory {
+  return {
+    id: Number(row.id),
+    name: row.name,
+    postCount: Number(row.post_count || 0),
+  };
 }
 
 export function toCatalogPost(row: DbPostRecord): CatalogPost {
@@ -180,6 +218,8 @@ export function toCatalogPost(row: DbPostRecord): CatalogPost {
     title: row.title,
     thumbnailUrl,
     hasVideoLink: Boolean(row.video_link),
+    categoryId: row.category_id ? Number(row.category_id) : null,
+    categoryName: row.category_name || null,
     createdAt:
       typeof row.created_at === 'string'
         ? row.created_at
@@ -189,6 +229,7 @@ export function toCatalogPost(row: DbPostRecord): CatalogPost {
 
 export async function listPosts(params: {
   query?: string;
+  categoryId?: number | null;
   page?: number;
   limit?: number;
 }): Promise<{ items: DbPostRecord[]; total: number; page: number; limit: number }> {
@@ -196,16 +237,29 @@ export async function listPosts(params: {
   const limit = Math.min(50, Math.max(1, Math.floor(params.limit || 24)));
   const offset = (page - 1) * limit;
   const trimmed = (params.query || '').trim();
+  const categoryId =
+    params.categoryId && Number.isInteger(params.categoryId) && params.categoryId > 0
+      ? params.categoryId
+      : null;
 
   const pool = getPool();
   if (!pool) {
-    const filtered = trimmed
-      ? previewPosts.filter(
-          (p) =>
-            p.title.toLowerCase().includes(trimmed.toLowerCase()) ||
-            p.caption.toLowerCase().includes(trimmed.toLowerCase()),
-        )
-      : previewPosts;
+    let filtered = previewPosts;
+    if (categoryId) {
+      const cat = previewCategories.find((c) => c.id === categoryId);
+      filtered = filtered.filter(
+        (p) =>
+          p.category_id === categoryId ||
+          (cat?.source_chat_id && p.source_chat_id === cat.source_chat_id),
+      );
+    }
+    if (trimmed) {
+      filtered = filtered.filter(
+        (p) =>
+          p.title.toLowerCase().includes(trimmed.toLowerCase()) ||
+          p.caption.toLowerCase().includes(trimmed.toLowerCase()),
+      );
+    }
     return {
       items: filtered.slice(offset, offset + limit),
       total: filtered.length,
@@ -216,46 +270,50 @@ export async function listPosts(params: {
 
   try {
     await ensureSchema();
-    if (trimmed) {
-      const pattern = `%${trimmed.replace(/[%_\\]/g, '\\$&')}%`;
-      const [countRes, rowsRes] = await Promise.all([
-        pool.query<{ count: string }>(
-          `SELECT COUNT(*)::text AS count
-           FROM posts
-           WHERE title ILIKE $1 ESCAPE '\\' OR caption ILIKE $1 ESCAPE '\\'`,
-          [pattern],
-        ),
-        pool.query<DbPostRecord>(
-          `SELECT id, title, caption, thumbnail_file_id, thumbnail_url, video_link,
-                  source_chat_id::text, source_message_id::int, db_chat_id::text,
-                  db_message_id::int, deliver_count, created_at
-           FROM posts
-           WHERE title ILIKE $1 ESCAPE '\\' OR caption ILIKE $1 ESCAPE '\\'
-           ORDER BY id DESC
-           LIMIT $2 OFFSET $3`,
-          [pattern, limit, offset],
-        ),
-      ]);
-      return {
-        items: rowsRes.rows,
-        total: Number.parseInt(countRes.rows[0]?.count || '0', 10),
-        page,
-        limit,
-      };
+    const conditions: string[] = [];
+    const values: unknown[] = [];
+
+    if (categoryId) {
+      values.push(categoryId);
+      const idx = values.length;
+      conditions.push(
+        `(p.category_id = $${idx} OR EXISTS (SELECT 1 FROM categories fc WHERE fc.id = $${idx} AND fc.source_chat_id IS NOT NULL AND fc.source_chat_id = p.source_chat_id))`,
+      );
     }
 
+    if (trimmed) {
+      values.push(`%${trimmed.replace(/[%_\\]/g, '\\$&')}%`);
+      const idx = values.length;
+      conditions.push(`(p.title ILIKE $${idx} ESCAPE '\\' OR p.caption ILIKE $${idx} ESCAPE '\\')`);
+    }
+
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const limitIdx = values.length + 1;
+    const offsetIdx = values.length + 2;
+
     const [countRes, rowsRes] = await Promise.all([
-      pool.query<{ count: string }>('SELECT COUNT(*)::text AS count FROM posts'),
+      pool.query<{ count: string }>(
+        `SELECT COUNT(*)::text AS count FROM posts p ${whereClause}`,
+        values,
+      ),
       pool.query<DbPostRecord>(
-        `SELECT id, title, caption, thumbnail_file_id, thumbnail_url, video_link,
-                source_chat_id::text, source_message_id::int, db_chat_id::text,
-                db_message_id::int, deliver_count, created_at
-         FROM posts
-         ORDER BY id DESC
-         LIMIT $1 OFFSET $2`,
-        [limit, offset],
+        `SELECT p.id, p.title, p.caption, p.thumbnail_file_id, p.thumbnail_url, p.video_link,
+                p.source_chat_id::text, p.source_message_id::int, p.db_chat_id::text,
+                p.db_message_id::int,
+                COALESCE(p.category_id, c.id)::int AS category_id,
+                c.name AS category_name,
+                p.deliver_count, p.created_at
+         FROM posts p
+         LEFT JOIN categories c
+           ON c.id = p.category_id
+           OR (p.category_id IS NULL AND c.source_chat_id IS NOT NULL AND c.source_chat_id = p.source_chat_id)
+         ${whereClause}
+         ORDER BY p.id DESC
+         LIMIT $${limitIdx} OFFSET $${offsetIdx}`,
+        [...values, limit, offset],
       ),
     ]);
+
     return {
       items: rowsRes.rows,
       total: Number.parseInt(countRes.rows[0]?.count || '0', 10),
@@ -367,6 +425,7 @@ export interface UpsertPostInput {
   sourceMessageId: number | null;
   dbChatId: string;
   dbMessageId: number;
+  categoryId?: number | null;
 }
 
 export async function upsertPost(input: UpsertPostInput): Promise<{
@@ -386,6 +445,11 @@ export async function upsertPost(input: UpsertPostInput): Promise<{
     if (existing) {
       return { record: existing, inserted: false };
     }
+    const matchedCat =
+      input.categoryId ??
+      (input.sourceChatId
+        ? previewCategories.find((c) => c.source_chat_id === input.sourceChatId)?.id ?? null
+        : null);
     const created: DbPostRecord = {
       id: (previewPosts[previewPosts.length - 1]?.id || 0) + 1,
       title: input.title,
@@ -397,6 +461,7 @@ export async function upsertPost(input: UpsertPostInput): Promise<{
       source_message_id: input.sourceMessageId,
       db_chat_id: input.dbChatId,
       db_message_id: input.dbMessageId,
+      category_id: matchedCat,
       deliver_count: 0,
       created_at: new Date().toISOString(),
     };
@@ -406,16 +471,29 @@ export async function upsertPost(input: UpsertPostInput): Promise<{
 
   try {
     await ensureSchema();
+    let resolvedCategoryId: number | null =
+      input.categoryId && Number.isInteger(input.categoryId) && input.categoryId > 0
+        ? input.categoryId
+        : null;
+
+    if (!resolvedCategoryId && input.sourceChatId) {
+      const catRes = await pool.query<{ id: number }>(
+        'SELECT id FROM categories WHERE source_chat_id = $1 LIMIT 1',
+        [input.sourceChatId],
+      );
+      resolvedCategoryId = catRes.rows[0]?.id ?? null;
+    }
+
     const res = await pool.query<DbPostRecord>(
       `INSERT INTO posts (
          title, caption, thumbnail_file_id, thumbnail_url, video_link,
-         source_chat_id, source_message_id, db_chat_id, db_message_id
+         source_chat_id, source_message_id, db_chat_id, db_message_id, category_id
        )
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
        ON CONFLICT DO NOTHING
        RETURNING id, title, caption, thumbnail_file_id, thumbnail_url, video_link,
                  source_chat_id::text, source_message_id::int, db_chat_id::text,
-                 db_message_id::int, deliver_count, created_at`,
+                 db_message_id::int, category_id::int, deliver_count, created_at`,
       [
         input.title,
         input.caption,
@@ -426,6 +504,7 @@ export async function upsertPost(input: UpsertPostInput): Promise<{
         input.sourceMessageId,
         input.dbChatId,
         input.dbMessageId,
+        resolvedCategoryId,
       ],
     );
     if (res.rows[0]) {
@@ -559,22 +638,54 @@ export async function upsertBotUser(user: {
   id: number;
   username?: string;
   first_name?: string;
-}): Promise<void> {
+}): Promise<{ isNew: boolean }> {
   const pool = getPool();
-  if (!pool) return;
+  if (!pool) return { isNew: false };
   try {
     await ensureSchema();
-    await pool.query(
+    const res = await pool.query<{ is_new: boolean }>(
       `INSERT INTO bot_users (telegram_id, username, first_name, last_active_at)
        VALUES ($1, $2, $3, NOW())
        ON CONFLICT (telegram_id) DO UPDATE
-       SET username = EXCLUDED.username,
-           first_name = EXCLUDED.first_name,
-           last_active_at = NOW()`,
+       SET username = COALESCE(EXCLUDED.username, bot_users.username),
+           first_name = COALESCE(EXCLUDED.first_name, bot_users.first_name),
+           last_active_at = NOW()
+       RETURNING (xmax = 0) AS is_new`,
       [user.id, user.username || null, user.first_name || null],
     );
+    return { isNew: Boolean(res.rows[0]?.is_new) };
   } catch (error) {
     console.error('Database upsertBotUser failed:', error);
+    return { isNew: false };
+  }
+}
+
+export async function getBotUserById(telegramId: number): Promise<{
+  id: number;
+  username: string | null;
+  first_name: string | null;
+} | null> {
+  const pool = getPool();
+  if (!pool) return null;
+  try {
+    await ensureSchema();
+    const res = await pool.query<{
+      telegram_id: string;
+      username: string | null;
+      first_name: string | null;
+    }>(
+      'SELECT telegram_id::text, username, first_name FROM bot_users WHERE telegram_id = $1 LIMIT 1',
+      [telegramId],
+    );
+    const row = res.rows[0];
+    if (!row) return null;
+    return {
+      id: Number(row.telegram_id),
+      username: row.username,
+      first_name: row.first_name,
+    };
+  } catch {
+    return null;
   }
 }
 
@@ -725,6 +836,19 @@ export async function getConfiguredSourceChannelId(): Promise<string | null> {
   return /^-?\d+$/.test(envId) ? envId : null;
 }
 
+export async function getConfiguredLogChannelId(): Promise<string | null> {
+  const saved = await getSetting('log_channel_id');
+  if (saved !== null) {
+    const clean = saved.trim();
+    if (!clean || clean.toLowerCase() === 'none' || clean.toLowerCase() === 'off') {
+      return null;
+    }
+    return /^-?\d+$/.test(clean) ? clean : null;
+  }
+  const envId = (process.env.LOG_CHANNEL_ID || 'none').trim();
+  return /^-?\d+$/.test(envId) ? envId : null;
+}
+
 export async function isAutoIndexEnabled(): Promise<boolean> {
   const saved = await getSetting('auto_index');
   if (saved === null) return true;
@@ -823,9 +947,10 @@ export async function popDueScheduledDeletes(
 }
 
 export async function getStats(): Promise<BotStats> {
-  const [dbChannelId, sourceChannelId, autoIndex] = await Promise.all([
+  const [dbChannelId, sourceChannelId, logChannelId, autoIndex] = await Promise.all([
     getConfiguredDbChannelId(),
     getConfiguredSourceChannelId(),
+    getConfiguredLogChannelId(),
     isAutoIndexEnabled(),
   ]);
 
@@ -843,6 +968,7 @@ export async function getStats(): Promise<BotStats> {
       deliveriesToday: 0,
       dbChannelId,
       sourceChannelId,
+      logChannelId,
       autoIndex,
       topPosts,
     };
@@ -872,6 +998,7 @@ export async function getStats(): Promise<BotStats> {
     deliveriesToday: Number.parseInt(todayRes.rows[0]?.count || '0', 10),
     dbChannelId,
     sourceChannelId,
+    logChannelId,
     autoIndex,
     topPosts: topRes.rows.map((r) => ({
       id: r.id,
@@ -879,4 +1006,435 @@ export async function getStats(): Promise<BotStats> {
       deliverCount: r.deliver_count,
     })),
   };
+}
+
+export async function listCategories(): Promise<DbCategoryRecord[]> {
+  const pool = getPool();
+  if (!pool) {
+    return previewCategories.map((c) => ({
+      ...c,
+      post_count: previewPosts.filter(
+        (p) =>
+          p.category_id === c.id ||
+          (c.source_chat_id && p.source_chat_id === c.source_chat_id),
+      ).length,
+    }));
+  }
+
+  await ensureSchema();
+  const res = await pool.query<DbCategoryRecord>(
+    `SELECT c.id::int,
+            c.name,
+            c.source_chat_id::text,
+            COUNT(p.id)::int AS post_count,
+            c.created_at
+     FROM categories c
+     LEFT JOIN posts p
+       ON p.category_id = c.id
+       OR (p.category_id IS NULL AND c.source_chat_id IS NOT NULL AND p.source_chat_id = c.source_chat_id)
+     GROUP BY c.id
+     ORDER BY c.name ASC`,
+  );
+  return res.rows;
+}
+
+export async function getCategoryById(id: number): Promise<DbCategoryRecord | null> {
+  if (!Number.isInteger(id) || id <= 0) return null;
+  const pool = getPool();
+  if (!pool) {
+    const found = previewCategories.find((c) => c.id === id);
+    if (!found) return null;
+    return {
+      ...found,
+      post_count: previewPosts.filter(
+        (p) =>
+          p.category_id === found.id ||
+          (found.source_chat_id && p.source_chat_id === found.source_chat_id),
+      ).length,
+    };
+  }
+
+  await ensureSchema();
+  const res = await pool.query<DbCategoryRecord>(
+    `SELECT c.id::int,
+            c.name,
+            c.source_chat_id::text,
+            COUNT(p.id)::int AS post_count,
+            c.created_at
+     FROM categories c
+     LEFT JOIN posts p
+       ON p.category_id = c.id
+       OR (p.category_id IS NULL AND c.source_chat_id IS NOT NULL AND p.source_chat_id = c.source_chat_id)
+     WHERE c.id = $1
+     GROUP BY c.id`,
+    [id],
+  );
+  return res.rows[0] || null;
+}
+
+export async function findCategoryBySourceChatId(
+  sourceChatId: string,
+): Promise<DbCategoryRecord | null> {
+  const cleanId = sourceChatId.trim();
+  if (!/^-?\d+$/.test(cleanId)) return null;
+
+  const pool = getPool();
+  if (!pool) {
+    return previewCategories.find((c) => c.source_chat_id === cleanId) || null;
+  }
+
+  await ensureSchema();
+  const res = await pool.query<DbCategoryRecord>(
+    `SELECT id::int, name, source_chat_id::text, 0::int AS post_count, created_at
+     FROM categories
+     WHERE source_chat_id = $1
+     LIMIT 1`,
+    [cleanId],
+  );
+  return res.rows[0] || null;
+}
+
+export async function createCategory(
+  name: string,
+  sourceChatId: string | null,
+): Promise<{
+  ok: boolean;
+  category?: DbCategoryRecord;
+  linkedPosts?: number;
+  error?: string;
+}> {
+  const cleanName = name.trim().slice(0, 60);
+  if (!cleanName) {
+    return { ok: false, error: 'Category name cannot be empty.' };
+  }
+  const cleanChannel = sourceChatId && /^-?\d+$/.test(sourceChatId.trim())
+    ? sourceChatId.trim()
+    : null;
+
+  const pool = getPool();
+  if (!pool) {
+    if (previewCategories.some((c) => c.name.toLowerCase() === cleanName.toLowerCase())) {
+      return { ok: false, error: `Category "${cleanName}" already exists.` };
+    }
+    if (cleanChannel && previewCategories.some((c) => c.source_chat_id === cleanChannel)) {
+      return { ok: false, error: 'That Source Channel is already assigned to another category.' };
+    }
+    const created: DbCategoryRecord = {
+      id: (previewCategories[previewCategories.length - 1]?.id || 0) + 1,
+      name: cleanName,
+      source_chat_id: cleanChannel,
+      post_count: 0,
+      created_at: new Date().toISOString(),
+    };
+    previewCategories.push(created);
+    return { ok: true, category: created, linkedPosts: 0 };
+  }
+
+  await ensureSchema();
+  try {
+    const res = await pool.query<DbCategoryRecord>(
+      `INSERT INTO categories (name, source_chat_id)
+       VALUES ($1, $2)
+       RETURNING id::int, name, source_chat_id::text, 0::int AS post_count, created_at`,
+      [cleanName, cleanChannel],
+    );
+    const created = res.rows[0];
+    let linkedPosts = 0;
+
+    if (cleanChannel) {
+      const linkRes = await pool.query(
+        'UPDATE posts SET category_id = $1 WHERE source_chat_id = $2',
+        [created.id, cleanChannel],
+      );
+      linkedPosts = linkRes.rowCount || 0;
+    }
+
+    return {
+      ok: true,
+      category: { ...created, post_count: linkedPosts },
+      linkedPosts,
+    };
+  } catch (err: unknown) {
+    const pgErr = err as { code?: string; constraint?: string };
+    if (pgErr?.code === '23505') {
+      if (pgErr.constraint?.includes('source_chat_id')) {
+        return {
+          ok: false,
+          error: 'That Source Channel is already assigned to another category.',
+        };
+      }
+      return { ok: false, error: `A category named "${cleanName}" already exists.` };
+    }
+    throw err;
+  }
+}
+
+export async function renameCategory(
+  id: number,
+  newName: string,
+): Promise<{ ok: boolean; error?: string }> {
+  const cleanName = newName.trim().slice(0, 60);
+  if (!cleanName) {
+    return { ok: false, error: 'Category name cannot be empty.' };
+  }
+
+  const pool = getPool();
+  if (!pool) {
+    const target = previewCategories.find((c) => c.id === id);
+    if (!target) return { ok: false, error: 'Category not found.' };
+    target.name = cleanName;
+    return { ok: true };
+  }
+
+  await ensureSchema();
+  try {
+    const res = await pool.query('UPDATE categories SET name = $1 WHERE id = $2', [
+      cleanName,
+      id,
+    ]);
+    if ((res.rowCount || 0) === 0) {
+      return { ok: false, error: 'Category not found.' };
+    }
+    return { ok: true };
+  } catch (err: unknown) {
+    const pgErr = err as { code?: string };
+    if (pgErr?.code === '23505') {
+      return { ok: false, error: `A category named "${cleanName}" already exists.` };
+    }
+    throw err;
+  }
+}
+
+export async function setCategorySourceChannel(
+  id: number,
+  sourceChatId: string,
+): Promise<{ ok: boolean; linkedPosts?: number; error?: string }> {
+  const cleanChannel = sourceChatId.trim();
+  if (!/^-?\d+$/.test(cleanChannel)) {
+    return { ok: false, error: 'Invalid numeric channel ID.' };
+  }
+
+  const pool = getPool();
+  if (!pool) {
+    const target = previewCategories.find((c) => c.id === id);
+    if (!target) return { ok: false, error: 'Category not found.' };
+    target.source_chat_id = cleanChannel;
+    return { ok: true, linkedPosts: 0 };
+  }
+
+  await ensureSchema();
+  try {
+    const res = await pool.query(
+      'UPDATE categories SET source_chat_id = $1 WHERE id = $2',
+      [cleanChannel, id],
+    );
+    if ((res.rowCount || 0) === 0) {
+      return { ok: false, error: 'Category not found.' };
+    }
+    const linkRes = await pool.query(
+      'UPDATE posts SET category_id = $1 WHERE source_chat_id = $2',
+      [id, cleanChannel],
+    );
+    return { ok: true, linkedPosts: linkRes.rowCount || 0 };
+  } catch (err: unknown) {
+    const pgErr = err as { code?: string };
+    if (pgErr?.code === '23505') {
+      return {
+        ok: false,
+        error: 'That Source Channel is already assigned to another category.',
+      };
+    }
+    throw err;
+  }
+}
+
+export async function deleteCategory(
+  id: number,
+  deletePostsToo = false,
+): Promise<{ deleted: boolean; deletedPosts: number }> {
+  const pool = getPool();
+  if (!pool) {
+    const before = previewCategories.length;
+    previewCategories = previewCategories.filter((c) => c.id !== id);
+    let deletedPosts = 0;
+    if (deletePostsToo) {
+      const beforePosts = previewPosts.length;
+      previewPosts = previewPosts.filter((p) => p.category_id !== id);
+      deletedPosts = beforePosts - previewPosts.length;
+    } else {
+      previewPosts = previewPosts.map((p) =>
+        p.category_id === id ? { ...p, category_id: null } : p,
+      );
+    }
+    return { deleted: previewCategories.length < before, deletedPosts };
+  }
+
+  await ensureSchema();
+  let deletedPosts = 0;
+  if (deletePostsToo) {
+    const delPostsRes = await pool.query(
+      `DELETE FROM posts p
+       WHERE p.category_id = $1
+          OR EXISTS (
+            SELECT 1 FROM categories c
+            WHERE c.id = $1 AND c.source_chat_id IS NOT NULL AND c.source_chat_id = p.source_chat_id
+          )`,
+      [id],
+    );
+    deletedPosts = delPostsRes.rowCount || 0;
+  }
+  const res = await pool.query('DELETE FROM categories WHERE id = $1', [id]);
+  return { deleted: (res.rowCount || 0) > 0, deletedPosts };
+}
+
+export async function isForceSubEnabled(): Promise<boolean> {
+  const saved = await getSetting('force_sub_enabled');
+  if (saved === null) return true; // Enabled automatically once channels are added
+  return saved === 'true';
+}
+
+export async function listForceSubChannels(): Promise<DbForceSubChannel[]> {
+  const pool = getPool();
+  if (!pool) {
+    return [...previewForceSubChannels];
+  }
+  await ensureSchema();
+  const res = await pool.query<DbForceSubChannel>(
+    `SELECT id::int, chat_id::text, title, invite_link, created_at
+     FROM force_sub_channels
+     ORDER BY id ASC`,
+  );
+  return res.rows;
+}
+
+export async function getForceSubChannelById(id: number): Promise<DbForceSubChannel | null> {
+  if (!Number.isInteger(id) || id <= 0) return null;
+  const pool = getPool();
+  if (!pool) {
+    return previewForceSubChannels.find((c) => c.id === id) || null;
+  }
+  await ensureSchema();
+  const res = await pool.query<DbForceSubChannel>(
+    `SELECT id::int, chat_id::text, title, invite_link, created_at
+     FROM force_sub_channels
+     WHERE id = $1
+     LIMIT 1`,
+    [id],
+  );
+  return res.rows[0] || null;
+}
+
+export async function findForceSubChannelByChatId(
+  chatId: string,
+): Promise<DbForceSubChannel | null> {
+  const cleanId = chatId.trim();
+  if (!/^-?\d+$/.test(cleanId)) return null;
+  const pool = getPool();
+  if (!pool) {
+    return previewForceSubChannels.find((c) => c.chat_id === cleanId) || null;
+  }
+  await ensureSchema();
+  const res = await pool.query<DbForceSubChannel>(
+    `SELECT id::int, chat_id::text, title, invite_link, created_at
+     FROM force_sub_channels
+     WHERE chat_id = $1
+     LIMIT 1`,
+    [cleanId],
+  );
+  return res.rows[0] || null;
+}
+
+export async function upsertForceSubChannel(input: {
+  chatId: string;
+  title: string;
+  inviteLink: string | null;
+}): Promise<DbForceSubChannel> {
+  const cleanChatId = input.chatId.trim();
+  const cleanTitle = (input.title || 'Channel').trim().slice(0, 120) || 'Channel';
+  const cleanLink = input.inviteLink?.trim() || null;
+
+  const pool = getPool();
+  if (!pool) {
+    const existing = previewForceSubChannels.find((c) => c.chat_id === cleanChatId);
+    if (existing) {
+      existing.title = cleanTitle;
+      existing.invite_link = cleanLink;
+      return existing;
+    }
+    const created: DbForceSubChannel = {
+      id: (previewForceSubChannels[previewForceSubChannels.length - 1]?.id || 0) + 1,
+      chat_id: cleanChatId,
+      title: cleanTitle,
+      invite_link: cleanLink,
+      created_at: new Date().toISOString(),
+    };
+    previewForceSubChannels.push(created);
+    return created;
+  }
+
+  await ensureSchema();
+  const res = await pool.query<DbForceSubChannel>(
+    `INSERT INTO force_sub_channels (chat_id, title, invite_link)
+     VALUES ($1, $2, $3)
+     ON CONFLICT (chat_id) DO UPDATE
+     SET title = EXCLUDED.title,
+         invite_link = COALESCE(EXCLUDED.invite_link, force_sub_channels.invite_link)
+     RETURNING id::int, chat_id::text, title, invite_link, created_at`,
+    [cleanChatId, cleanTitle, cleanLink],
+  );
+  return res.rows[0];
+}
+
+export async function updateForceSubInviteLink(
+  id: number,
+  inviteLink: string,
+  title?: string,
+): Promise<boolean> {
+  if (!Number.isInteger(id) || id <= 0) return false;
+  const pool = getPool();
+  if (!pool) {
+    const target = previewForceSubChannels.find((c) => c.id === id);
+    if (!target) return false;
+    target.invite_link = inviteLink;
+    if (title) target.title = title.slice(0, 120);
+    return true;
+  }
+  await ensureSchema();
+  const res = title
+    ? await pool.query(
+        'UPDATE force_sub_channels SET invite_link = $1, title = $2 WHERE id = $3',
+        [inviteLink, title.slice(0, 120), id],
+      )
+    : await pool.query('UPDATE force_sub_channels SET invite_link = $1 WHERE id = $2', [
+        inviteLink,
+        id,
+      ]);
+  return (res.rowCount || 0) > 0;
+}
+
+export async function deleteForceSubChannelById(id: number): Promise<boolean> {
+  if (!Number.isInteger(id) || id <= 0) return false;
+  const pool = getPool();
+  if (!pool) {
+    const before = previewForceSubChannels.length;
+    previewForceSubChannels = previewForceSubChannels.filter((c) => c.id !== id);
+    return previewForceSubChannels.length < before;
+  }
+  await ensureSchema();
+  const res = await pool.query('DELETE FROM force_sub_channels WHERE id = $1', [id]);
+  return (res.rowCount || 0) > 0;
+}
+
+export async function deleteForceSubChannelByChatId(chatId: string): Promise<boolean> {
+  const cleanId = chatId.trim();
+  if (!/^-?\d+$/.test(cleanId)) return false;
+  const pool = getPool();
+  if (!pool) {
+    const before = previewForceSubChannels.length;
+    previewForceSubChannels = previewForceSubChannels.filter((c) => c.chat_id !== cleanId);
+    return previewForceSubChannels.length < before;
+  }
+  await ensureSchema();
+  const res = await pool.query('DELETE FROM force_sub_channels WHERE chat_id = $1', [cleanId]);
+  return (res.rowCount || 0) > 0;
 }

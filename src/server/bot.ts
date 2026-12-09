@@ -1,27 +1,44 @@
 import {
   clearAllPosts,
+  createCategory,
+  deleteCategory,
+  deleteForceSubChannelByChatId,
+  deleteForceSubChannelById,
   deletePostById,
+  findCategoryBySourceChatId,
+  findForceSubChannelByChatId,
   findPostByChannelMessage,
   getAllActiveUserIds,
   getAutoDeleteMinutes,
+  getBotUserById,
   getBulkBatch,
+  getCategoryById,
   getConfiguredDbChannelId,
+  getConfiguredLogChannelId,
   getConfiguredSourceChannelId,
+  getForceSubChannelById,
   getHighestSourceMessageId,
   getPostById,
   getPostsByIds,
   getStats,
   isAutoIndexEnabled,
+  isForceSubEnabled,
   isUserBanned,
+  listCategories,
+  listForceSubChannels,
   listPosts,
   logDeliveries,
   popDueScheduledDeletes,
+  renameCategory,
   reparseAllPostTitles,
   scheduleMessagesForDeletion,
+  setCategorySourceChannel,
   setSetting,
   setUserBanned,
+  updateForceSubInviteLink,
   updatePostTitle,
   upsertBotUser,
+  upsertForceSubChannel,
   upsertPost,
 } from './db.ts';
 import {
@@ -43,16 +60,24 @@ import {
   type TelegramUpdate,
   answerCallbackQuery,
   copyMessage,
+  createChatInviteLink,
   deleteMessage,
   deleteMessages,
   editMessageText,
   escapeHtml,
+  exportChatInviteLink,
   forwardMessage,
   getBotToken,
+  getChat,
+  getChatMember,
   sendMessage,
   tgCall,
 } from './telegramApi.ts';
-import { type DbPostRecord, MAX_BULK_SELECTION } from '../shared/types.ts';
+import {
+  type DbForceSubChannel,
+  type DbPostRecord,
+  MAX_BULK_SELECTION,
+} from '../shared/types.ts';
 
 interface PendingForwardTarget {
   sourceChatId: string;
@@ -70,6 +95,14 @@ type PendingAdminAction =
   | { type: 'edit_post_title'; postId: number }
   | { type: 'delete_post_id' }
   | { type: 'delete_by_id' }
+  | { type: 'cat_add_name' }
+  | { type: 'cat_add_channel'; name: string }
+  | { type: 'cat_rename'; categoryId: number }
+  | { type: 'cat_set_channel'; categoryId: number }
+  | { type: 'cat_index_range'; categoryId: number; categoryName: string; sourceChatId: string }
+  | { type: 'cat_from_forward'; sourceChatId: string; sourceTitle: string; lastMessageId: number }
+  | { type: 'fsub_add' }
+  | { type: 'setlog' }
   | { type: 'ban_user_id' }
   | { type: 'unban_user_id' }
   | { type: 'broadcast' };
@@ -144,10 +177,113 @@ function getWebAppUrl(): string | null {
   }
 }
 
+function formatLogTimestamp(): string {
+  return new Date().toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
+}
+
+function formatUserDisplay(
+  userId: number,
+  user?: { first_name?: string | null; last_name?: string | null; username?: string | null } | null,
+): string {
+  const fullName = [user?.first_name, user?.last_name].filter(Boolean).join(' ').trim();
+  const namePart = fullName ? `<b>${escapeHtml(fullName)}</b>` : '<b>Unknown</b>';
+  const usernamePart = user?.username ? ` (@${escapeHtml(user.username)})` : '';
+  return `${namePart}${usernamePart} · <code>${userId}</code>`;
+}
+
+export async function sendNewUserLog(
+  user: {
+    id: number;
+    first_name?: string;
+    last_name?: string;
+    username?: string;
+  },
+  source = 'Bot',
+): Promise<void> {
+  try {
+    const logChannelId = await getConfiguredLogChannelId();
+    if (!logChannelId) return;
+
+    const fullName = [user.first_name, user.last_name].filter(Boolean).join(' ').trim() || 'Unknown';
+    const lines = [
+      '<b>👤 New User Joined</b> #NewUser',
+      '',
+      `Name: <b>${escapeHtml(fullName)}</b>`,
+      `Username: ${user.username ? `@${escapeHtml(user.username)}` : '<i>None</i>'}`,
+      `User ID: <code>${user.id}</code>`,
+      `Source: <code>${escapeHtml(source)}</code>`,
+      `Time: <code>${formatLogTimestamp()}</code>`,
+    ];
+
+    await sendMessage(logChannelId, lines.join('\n')).catch((err) => {
+      console.warn('Failed to post new-user log:', err instanceof Error ? err.message : err);
+    });
+  } catch {
+    // Logging must never disrupt user flows
+  }
+}
+
+export async function sendFileDeliveryLog(params: {
+  userId: number;
+  user?: {
+    first_name?: string | null;
+    last_name?: string | null;
+    username?: string | null;
+  } | null;
+  posts: Array<{ id: number; title: string }>;
+  via: 'miniapp' | 'bot' | 'deeplink';
+}): Promise<void> {
+  if (params.posts.length === 0) return;
+  try {
+    const logChannelId = await getConfiguredLogChannelId();
+    if (!logChannelId) return;
+
+    const userRecord = params.user ?? (await getBotUserById(params.userId));
+    const viaLabel =
+      params.via === 'miniapp'
+        ? 'Mini App'
+        : params.via === 'deeplink'
+          ? 'Website / Deep Link'
+          : 'Bot Search';
+
+    const shownPosts = params.posts.slice(0, 8);
+    const postLines = shownPosts.map(
+      (p) =>
+        `• <code>#${p.id}</code> — ${escapeHtml(p.title.slice(0, 80))}${p.title.length > 80 ? '…' : ''}`,
+    );
+    if (params.posts.length > shownPosts.length) {
+      postLines.push(`<i>…and ${params.posts.length - shownPosts.length} more</i>`);
+    }
+
+    const lines = [
+      '<b>📦 File Delivered</b> #Delivery',
+      '',
+      `User: ${formatUserDisplay(params.userId, userRecord)}`,
+      `Via: <code>${viaLabel}</code>`,
+      `Count: <b>${params.posts.length} ${params.posts.length === 1 ? 'post' : 'posts'}</b>`,
+      '',
+      ...postLines,
+      '',
+      `Time: <code>${formatLogTimestamp()}</code>`,
+    ];
+
+    await sendMessage(logChannelId, lines.join('\n')).catch((err) => {
+      console.warn('Failed to post delivery log:', err instanceof Error ? err.message : err);
+    });
+  } catch {
+    // Logging must never disrupt file delivery
+  }
+}
+
 export async function deliverPostsToTelegramUser(
   telegramUserId: number,
   postIds: number[],
   via: 'miniapp' | 'bot' | 'deeplink',
+  userInfo?: {
+    first_name?: string;
+    last_name?: string;
+    username?: string;
+  },
 ): Promise<{ delivered: number; failed: number }> {
   const limitedIds = postIds.slice(0, MAX_BULK_SELECTION);
   const posts = await getPostsByIds(limitedIds);
@@ -158,6 +294,7 @@ export async function deliverPostsToTelegramUser(
   let delivered = 0;
   let failed = 0;
   const deliveredIds: number[] = [];
+  const deliveredPosts: Array<{ id: number; title: string }> = [];
   const sentMessageIds: number[] = [];
 
   for (let i = 0; i < posts.length; i++) {
@@ -169,6 +306,7 @@ export async function deliverPostsToTelegramUser(
       }
       delivered += 1;
       deliveredIds.push(post.id);
+      deliveredPosts.push({ id: post.id, title: post.title });
     } catch (err) {
       // Fallback if copyMessage fails (e.g. post missing in DB channel): send title + link
       if (post.video_link) {
@@ -182,6 +320,7 @@ export async function deliverPostsToTelegramUser(
           }
           delivered += 1;
           deliveredIds.push(post.id);
+          deliveredPosts.push({ id: post.id, title: post.title });
         } catch (fallbackErr) {
           console.error(`Fallback delivery failed for post #${post.id}:`, fallbackErr);
           failed += 1;
@@ -199,6 +338,12 @@ export async function deliverPostsToTelegramUser(
 
   if (deliveredIds.length > 0) {
     await logDeliveries(telegramUserId, deliveredIds, via);
+    void sendFileDeliveryLog({
+      userId: telegramUserId,
+      user: userInfo ?? null,
+      posts: deliveredPosts,
+      via,
+    });
   }
 
   if (sentMessageIds.length > 0) {
@@ -278,6 +423,162 @@ function buildMiniAppMarkup(): { inline_keyboard: TelegramInlineKeyboardButton[]
   };
 }
 
+async function generateChannelInviteLink(
+  chatIdOrUsername: string,
+  fallbackTitle?: string,
+): Promise<{
+  ok: boolean;
+  chatId?: string;
+  title?: string;
+  inviteLink?: string;
+  error?: string;
+}> {
+  let chatId = chatIdOrUsername.trim();
+  let title = fallbackTitle?.trim() || 'Channel';
+  let inviteLink: string | null = null;
+
+  try {
+    const chat = await getChat(chatId);
+    chatId = String(chat.id);
+    if (chat.title) {
+      title = chat.title;
+    }
+
+    // Prefer generating a dedicated invite link as channel admin
+    try {
+      const created = await createChatInviteLink(chatId, 'Force Subscribe');
+      if (created?.invite_link) {
+        inviteLink = created.invite_link;
+      }
+    } catch {
+      try {
+        const exported = await exportChatInviteLink(chatId);
+        if (exported) inviteLink = exported;
+      } catch {
+        if (chat.invite_link) {
+          inviteLink = chat.invite_link;
+        } else if (chat.username) {
+          inviteLink = `https://t.me/${chat.username}`;
+        }
+      }
+    }
+
+    if (!inviteLink) {
+      return {
+        ok: false,
+        error:
+          'Could not generate an invite link. Make sure the bot is an Admin in that channel with "Invite Users via Link" permission.',
+      };
+    }
+
+    return { ok: true, chatId, title, inviteLink };
+  } catch (err) {
+    const msg =
+      err instanceof TelegramApiError ? err.message : 'Unable to access that channel.';
+    return {
+      ok: false,
+      error: `Cannot access channel (${msg}). Make sure the bot is added as an Admin in that channel first.`,
+    };
+  }
+}
+
+export async function getMissingForceSubChannels(
+  userId: number,
+): Promise<DbForceSubChannel[]> {
+  if (isAdmin(userId)) return [];
+  const [enabled, channels] = await Promise.all([
+    isForceSubEnabled(),
+    listForceSubChannels(),
+  ]);
+  if (!enabled || channels.length === 0) return [];
+
+  const missing: DbForceSubChannel[] = [];
+
+  for (const ch of channels) {
+    let joined = false;
+    try {
+      const member = await getChatMember(ch.chat_id, userId);
+      joined =
+        member.status === 'creator' ||
+        member.status === 'administrator' ||
+        member.status === 'member' ||
+        (member.status === 'restricted' && member.is_member === true);
+    } catch (err) {
+      if (err instanceof TelegramApiError) {
+        const desc = err.message.toLowerCase();
+        if (desc.includes('user not found') || desc.includes('participant')) {
+          joined = false;
+        } else {
+          // Bot was removed or lacks access to channel -> don't brick all users
+          console.warn(`Force-sub check skipped for ${ch.chat_id}: ${err.message}`);
+          joined = true;
+        }
+      } else {
+        joined = true;
+      }
+    }
+
+    if (!joined) {
+      let inviteLink = ch.invite_link;
+      let title = ch.title;
+      if (!inviteLink) {
+        const gen = await generateChannelInviteLink(ch.chat_id, ch.title);
+        if (gen.ok && gen.inviteLink) {
+          inviteLink = gen.inviteLink;
+          title = gen.title || title;
+          await updateForceSubInviteLink(ch.id, inviteLink, title).catch(() => {});
+        }
+      }
+      if (inviteLink) {
+        missing.push({ ...ch, title, invite_link: inviteLink });
+      }
+    }
+  }
+
+  return missing;
+}
+
+export async function sendForceSubPrompt(
+  chatId: number,
+  missingChannels: DbForceSubChannel[],
+  resumeAction: string,
+  editMessageId?: number,
+): Promise<void> {
+  const plural = missingChannels.length > 1;
+  const text = [
+    '<b>🔒 Join Required Channel' + (plural ? 's' : '') + '</b>',
+    '',
+    `Please join ${plural ? 'all channels' : 'our channel'} below to use the bot and receive files.`,
+    'After joining, tap <b>✅ I Joined — Verify</b>.',
+  ].join('\n');
+
+  const rows: TelegramInlineKeyboardButton[][] = missingChannels
+    .filter((ch) => Boolean(ch.invite_link))
+    .map((ch, idx) => [
+      {
+        text: `🔗 Join ${ch.title || `Channel ${idx + 1}`}`,
+        url: ch.invite_link!,
+      },
+    ]);
+
+  rows.push([
+    {
+      text: '✅ I Joined — Verify',
+      callback_data: `fsub:check:${resumeAction}`,
+    },
+  ]);
+
+  if (editMessageId) {
+    await editMessageText(chatId, editMessageId, text, {
+      reply_markup: { inline_keyboard: rows },
+    }).catch(() => {});
+  } else {
+    await sendMessage(chatId, text, {
+      reply_markup: { inline_keyboard: rows },
+    });
+  }
+}
+
 async function sendSearchPage(
   chatId: number,
   query: string,
@@ -348,19 +649,32 @@ const CANCEL_ACTION_ROW: TelegramInlineKeyboardButton[] = [
 ];
 
 async function sendAdminPanel(chatId: number, editMessageId?: number): Promise<void> {
-  const [stats, autoDeleteMinutes] = await Promise.all([
-    getStats(),
-    getAutoDeleteMinutes(),
-  ]);
+  const [stats, autoDeleteMinutes, categories, forceSubChannels, forceSubEnabled] =
+    await Promise.all([
+      getStats(),
+      getAutoDeleteMinutes(),
+      listCategories(),
+      listForceSubChannels(),
+      isForceSubEnabled(),
+    ]);
   const job = getActiveIndexJob();
+
+  const fsubStatus =
+    forceSubChannels.length === 0
+      ? 'Not set'
+      : `${forceSubEnabled ? 'ON' : 'OFF'} (${forceSubChannels.length} ${
+          forceSubChannels.length === 1 ? 'channel' : 'channels'
+        })`;
 
   const lines = [
     '<b>Admin Control Panel</b>',
     '',
-    `Posts: <b>${stats.totalPosts}</b> · Users: <b>${stats.totalUsers}</b> · Banned: <b>${stats.bannedUsers}</b>`,
-    `Deliveries: <b>${stats.totalDeliveries}</b> (24h: <b>${stats.deliveriesToday}</b>)`,
+    `Posts: <b>${stats.totalPosts}</b> · Categories: <b>${categories.length}</b> · Users: <b>${stats.totalUsers}</b>`,
+    `Deliveries: <b>${stats.totalDeliveries}</b> (24h: <b>${stats.deliveriesToday}</b>) · Banned: <b>${stats.bannedUsers}</b>`,
     `DB Channel: <code>${escapeHtml(stats.dbChannelId || 'Not set')}</code>`,
-    `Source Channel: <code>${escapeHtml(stats.sourceChannelId || 'Not set')}</code>`,
+    `Default Source: <code>${escapeHtml(stats.sourceChannelId || 'Not set')}</code>`,
+    `Log Channel: <code>${escapeHtml(stats.logChannelId || 'Not set')}</code>`,
+    `Force Sub: <b>${fsubStatus}</b>`,
     `Auto-Index: <b>${stats.autoIndex ? 'ON' : 'OFF'}</b> · Auto-Delete: <b>${autoDeleteMinutes > 0 ? `${autoDeleteMinutes}m` : 'OFF'}</b>`,
     job?.running
       ? `Indexer: <b>Running (${job.currentId}/${job.endId})</b>`
@@ -373,12 +687,19 @@ async function sendAdminPanel(chatId: number, editMessageId?: number): Promise<v
       { text: '📥 Index Posts', callback_data: 'admin:index' },
     ],
     [
-      { text: '📢 Broadcast', callback_data: 'admin:broadcast' },
-      { text: '🔄 Re-parse Titles', callback_data: 'admin:reparse' },
+      { text: `📁 Categories (${categories.length})`, callback_data: 'admin:categories' },
+      { text: `🔒 Force Sub (${forceSubChannels.length})`, callback_data: 'admin:fsub' },
     ],
     [
       { text: '🗂 Set DB Channel', callback_data: 'admin:setdb' },
       { text: '📡 Set Source', callback_data: 'admin:setsource' },
+    ],
+    [
+      {
+        text: stats.logChannelId ? '📝 Log Channel: ON' : '📝 Log Channel: OFF',
+        callback_data: 'admin:logchannel',
+      },
+      { text: '📢 Broadcast', callback_data: 'admin:broadcast' },
     ],
     [
       {
@@ -396,13 +717,16 @@ async function sendAdminPanel(chatId: number, editMessageId?: number): Promise<v
     ],
     [
       { text: '✏️ Edit Post', callback_data: 'admin:edit' },
-      { text: '🧹 Clear Index', callback_data: 'admin:clear' },
+      { text: '🔄 Re-parse Titles', callback_data: 'admin:reparse' },
     ],
     [
       { text: '🚫 Ban User', callback_data: 'admin:ban' },
       { text: '✅ Unban User', callback_data: 'admin:unban' },
     ],
-    [{ text: '↻ Refresh', callback_data: 'admin:panel' }],
+    [
+      { text: '🧹 Clear Index', callback_data: 'admin:clear' },
+      { text: '↻ Refresh', callback_data: 'admin:panel' },
+    ],
   ];
 
   if (job?.running) {
@@ -601,6 +925,282 @@ async function sendDeleteConfirm(
       { text: 'Cancel', callback_data: 'admin:panel' },
     ],
   ];
+
+  if (editMessageId) {
+    await editMessageText(chatId, editMessageId, text, {
+      reply_markup: { inline_keyboard: keyboard },
+    }).catch(() => {});
+  } else {
+    await sendMessage(chatId, text, {
+      reply_markup: { inline_keyboard: keyboard },
+    });
+  }
+}
+
+async function sendAdminCategoriesMenu(
+  chatId: number,
+  editMessageId?: number,
+): Promise<void> {
+  const categories = await listCategories();
+
+  const lines: string[] = [
+    '<b>📁 Categories & Source Channels</b>',
+    '',
+    categories.length === 0
+      ? 'No categories configured yet. Add a category and link a dedicated Source Channel to filter posts on the website.'
+      : categories
+          .map(
+            (cat, idx) =>
+              `${idx + 1}. <b>${escapeHtml(cat.name)}</b> · ${cat.post_count} posts\n    Source: <code>${escapeHtml(cat.source_chat_id || 'Not linked')}</code>`,
+          )
+          .join('\n'),
+  ];
+
+  const rows: TelegramInlineKeyboardButton[][] = categories.map((cat) => [
+    {
+      text: `📁 ${cat.name} (${cat.post_count})`,
+      callback_data: `admin:cat_view:${cat.id}`,
+    },
+  ]);
+
+  rows.push([{ text: '➕ Add Category', callback_data: 'admin:cat_add' }]);
+  rows.push(BACK_TO_ADMIN_ROW);
+
+  if (editMessageId) {
+    await editMessageText(chatId, editMessageId, lines.join('\n'), {
+      reply_markup: { inline_keyboard: rows },
+    }).catch(() => {});
+  } else {
+    await sendMessage(chatId, lines.join('\n'), {
+      reply_markup: { inline_keyboard: rows },
+    });
+  }
+}
+
+async function sendAdminCategoryDetail(
+  chatId: number,
+  categoryId: number,
+  editMessageId?: number,
+): Promise<void> {
+  const cat = await getCategoryById(categoryId);
+  if (!cat) {
+    await sendAdminCategoriesMenu(chatId, editMessageId);
+    return;
+  }
+
+  const text = [
+    `<b>📁 Category: ${escapeHtml(cat.name)}</b>`,
+    '',
+    `Source Channel: <code>${escapeHtml(cat.source_chat_id || 'Not linked')}</code>`,
+    `Indexed Posts: <b>${cat.post_count}</b>`,
+    '',
+    'New posts published in this Source Channel are auto-indexed into this category when Auto-Index is ON.',
+  ].join('\n');
+
+  const keyboard: TelegramInlineKeyboardButton[][] = [
+    [
+      { text: '✏️ Rename', callback_data: `admin:cat_rename:${cat.id}` },
+      { text: '📡 Set Channel', callback_data: `admin:cat_setchan:${cat.id}` },
+    ],
+  ];
+
+  if (cat.source_chat_id) {
+    keyboard.push([
+      { text: '📥 Index Posts from Channel', callback_data: `admin:cat_index:${cat.id}` },
+    ]);
+  }
+
+  keyboard.push([
+    { text: '🗑 Delete Category', callback_data: `admin:cat_delete:${cat.id}` },
+  ]);
+  keyboard.push([
+    { text: '← All Categories', callback_data: 'admin:categories' },
+    { text: '← Admin', callback_data: 'admin:panel' },
+  ]);
+
+  if (editMessageId) {
+    await editMessageText(chatId, editMessageId, text, {
+      reply_markup: { inline_keyboard: keyboard },
+    }).catch(() => {});
+  } else {
+    await sendMessage(chatId, text, {
+      reply_markup: { inline_keyboard: keyboard },
+    });
+  }
+}
+
+async function sendAdminForceSubMenu(
+  chatId: number,
+  editMessageId?: number,
+): Promise<void> {
+  const [enabled, channels] = await Promise.all([
+    isForceSubEnabled(),
+    listForceSubChannels(),
+  ]);
+
+  const lines: string[] = [
+    '<b>🔒 Force Subscribe Channels</b>',
+    '',
+    `Status: <b>${enabled ? 'ON' : 'OFF'}</b>`,
+    '',
+    channels.length === 0
+      ? 'No force subscribe channels added yet.\nAdd the bot as an <b>Admin</b> (with "Invite Users via Link" permission) in your channel, then forward a message from it or use <code>/setfsub -100...</code>.'
+      : channels
+          .map(
+            (ch, idx) =>
+              `${idx + 1}. <b>${escapeHtml(ch.title)}</b>\n    ID: <code>${escapeHtml(ch.chat_id)}</code>\n    Link: ${escapeHtml(ch.invite_link || 'Pending')}`,
+          )
+          .join('\n'),
+  ];
+
+  const rows: TelegramInlineKeyboardButton[][] = channels.map((ch) => [
+    {
+      text: `🔒 ${ch.title} (${ch.chat_id})`,
+      callback_data: `admin:fsub_view:${ch.id}`,
+    },
+  ]);
+
+  rows.push([
+    { text: '➕ Add Channel', callback_data: 'admin:fsub_add' },
+    {
+      text: enabled ? '🔒 Status: ON' : '🔓 Status: OFF',
+      callback_data: 'admin:fsub_toggle',
+    },
+  ]);
+  rows.push(BACK_TO_ADMIN_ROW);
+
+  if (editMessageId) {
+    await editMessageText(chatId, editMessageId, lines.join('\n'), {
+      reply_markup: { inline_keyboard: rows },
+    }).catch(() => {});
+  } else {
+    await sendMessage(chatId, lines.join('\n'), {
+      reply_markup: { inline_keyboard: rows },
+    });
+  }
+}
+
+async function sendAdminForceSubDetail(
+  chatId: number,
+  channelRowId: number,
+  editMessageId?: number,
+): Promise<void> {
+  const ch = await getForceSubChannelById(channelRowId);
+  if (!ch) {
+    await sendAdminForceSubMenu(chatId, editMessageId);
+    return;
+  }
+
+  const text = [
+    `<b>🔒 Force Sub Channel</b>`,
+    '',
+    `Name: <b>${escapeHtml(ch.title)}</b>`,
+    `Channel ID: <code>${escapeHtml(ch.chat_id)}</code>`,
+    `Invite Link: ${ch.invite_link ? escapeHtml(ch.invite_link) : '<i>Not generated</i>'}`,
+  ].join('\n');
+
+  const keyboard: TelegramInlineKeyboardButton[][] = [
+    [
+      {
+        text: '🔄 Regenerate Invite Link',
+        callback_data: `admin:fsub_regen:${ch.id}`,
+      },
+    ],
+    [
+      {
+        text: '🗑 Remove Channel',
+        callback_data: `admin:fsub_del:${ch.id}`,
+      },
+    ],
+    [
+      { text: '← Force Sub Channels', callback_data: 'admin:fsub' },
+      { text: '← Admin', callback_data: 'admin:panel' },
+    ],
+  ];
+
+  if (editMessageId) {
+    await editMessageText(chatId, editMessageId, text, {
+      reply_markup: { inline_keyboard: keyboard },
+    }).catch(() => {});
+  } else {
+    await sendMessage(chatId, text, {
+      reply_markup: { inline_keyboard: keyboard },
+    });
+  }
+}
+
+async function configureLogChannel(
+  channelTarget: string,
+  fallbackTitle?: string,
+): Promise<{ ok: boolean; chatId?: string; title?: string; error?: string }> {
+  let chatId = channelTarget.trim();
+  let title = fallbackTitle?.trim() || chatId;
+
+  try {
+    const chat = await getChat(chatId);
+    chatId = String(chat.id);
+    if (chat.title) {
+      title = chat.title;
+    }
+  } catch (err) {
+    const msg =
+      err instanceof TelegramApiError ? err.message : 'Unable to access channel.';
+    return {
+      ok: false,
+      error: `Cannot access channel (${msg}). Make sure the bot is an Admin in that channel.`,
+    };
+  }
+
+  try {
+    await sendMessage(
+      chatId,
+      `✅ <b>Log Channel Connected</b>\nNew user joins and file deliveries will be logged here.\nTime: <code>${formatLogTimestamp()}</code>`,
+    );
+  } catch (err) {
+    const msg =
+      err instanceof TelegramApiError ? err.message : 'Unable to post to channel.';
+    return {
+      ok: false,
+      error: `Bot could not post to that channel (${msg}). Give the bot "Post Messages" admin permission.`,
+    };
+  }
+
+  await setSetting('log_channel_id', chatId);
+  return { ok: true, chatId, title };
+}
+
+async function sendAdminLogChannelMenu(
+  chatId: number,
+  editMessageId?: number,
+): Promise<void> {
+  const logChannelId = await getConfiguredLogChannelId();
+
+  const text = [
+    '<b>📝 Log Channel</b>',
+    '',
+    `Current Channel: <code>${escapeHtml(logChannelId || 'Not set')}</code>`,
+    '',
+    'When enabled, the bot automatically posts:',
+    '• <b>👤 New User Joined</b> (name, username, ID, source)',
+    '• <b>📦 File Delivered</b> (user, method, delivered posts)',
+  ].join('\n');
+
+  const keyboard: TelegramInlineKeyboardButton[][] = [
+    [
+      {
+        text: logChannelId ? '📝 Change Log Channel' : '📝 Set Log Channel',
+        callback_data: 'admin:setlog',
+      },
+    ],
+  ];
+
+  if (logChannelId) {
+    keyboard.push([
+      { text: '🧪 Send Test Log', callback_data: 'admin:testlog' },
+      { text: '🗑 Disable Logs', callback_data: 'admin:clearlog' },
+    ]);
+  }
+  keyboard.push(BACK_TO_ADMIN_ROW);
 
   if (editMessageId) {
     await editMessageText(chatId, editMessageId, text, {
@@ -1043,6 +1643,326 @@ async function handlePendingAdminInput(
     return true;
   }
 
+  if (action.type === 'cat_add_name') {
+    if (!text) {
+      await sendMessage(msg.chat.id, 'Send the category name (e.g. <code>Movies</code>):', {
+        reply_markup: { inline_keyboard: [CANCEL_ACTION_ROW] },
+      });
+      return true;
+    }
+    const cleanName = text.slice(0, 60);
+    pendingAdminAction.set(adminUserId, { type: 'cat_add_channel', name: cleanName });
+    await sendMessage(
+      msg.chat.id,
+      `Category name: <b>${escapeHtml(cleanName)}</b>\n\nNow <b>forward any post</b> from the Source Channel for this category, OR send its Channel ID (e.g. <code>-1001234567890</code>):`,
+      { reply_markup: { inline_keyboard: [CANCEL_ACTION_ROW] } },
+    );
+    return true;
+  }
+
+  if (action.type === 'cat_add_channel') {
+    const channelId = forwarded?.chatId || (/^-?\d+$/.test(text) ? text : null);
+    if (!channelId) {
+      await sendMessage(
+        msg.chat.id,
+        `Forward any post from the Source Channel for <b>${escapeHtml(action.name)}</b>, OR send its numeric Channel ID (e.g. <code>-1001234567890</code>):`,
+        { reply_markup: { inline_keyboard: [CANCEL_ACTION_ROW] } },
+      );
+      return true;
+    }
+    const result = await createCategory(action.name, channelId);
+    if (!result.ok || !result.category) {
+      await sendMessage(
+        msg.chat.id,
+        `${escapeHtml(result.error || 'Could not create category.')}\nTry another channel or cancel:`,
+        { reply_markup: { inline_keyboard: [CANCEL_ACTION_ROW] } },
+      );
+      return true;
+    }
+    pendingAdminAction.delete(adminUserId);
+
+    const dbChannelId = await getConfiguredDbChannelId();
+    const kb: TelegramInlineKeyboardButton[][] = [];
+    if (forwarded && dbChannelId && dbChannelId !== forwarded.chatId) {
+      pendingForwardByAdmin.set(adminUserId, {
+        sourceChatId: forwarded.chatId,
+        sourceTitle: forwarded.title,
+        lastMessageId: forwarded.messageId,
+        createdAt: Date.now(),
+      });
+      kb.push([
+        {
+          text: `📥 Index All (1 → ${forwarded.messageId})`,
+          callback_data: `idx:all:${forwarded.messageId}`,
+        },
+      ]);
+    }
+    kb.push([
+      { text: '📁 Open Category', callback_data: `admin:cat_view:${result.category.id}` },
+      { text: '← Categories', callback_data: 'admin:categories' },
+    ]);
+
+    const linkedNote =
+      result.linkedPosts && result.linkedPosts > 0
+        ? `\nLinked <b>${result.linkedPosts}</b> existing posts from this channel.`
+        : '';
+
+    await sendMessage(
+      msg.chat.id,
+      `Created category <b>${escapeHtml(result.category.name)}</b>\nSource Channel: <code>${escapeHtml(channelId)}</code>${
+        forwarded ? ` (${escapeHtml(forwarded.title)})` : ''
+      }${linkedNote}`,
+      { reply_markup: { inline_keyboard: kb } },
+    );
+    return true;
+  }
+
+  if (action.type === 'cat_from_forward') {
+    if (!text) {
+      await sendMessage(msg.chat.id, 'Send the category name for this channel:', {
+        reply_markup: { inline_keyboard: [CANCEL_ACTION_ROW] },
+      });
+      return true;
+    }
+    const result = await createCategory(text.slice(0, 60), action.sourceChatId);
+    if (!result.ok || !result.category) {
+      await sendMessage(
+        msg.chat.id,
+        `${escapeHtml(result.error || 'Could not create category.')}\nSend another name or cancel:`,
+        { reply_markup: { inline_keyboard: [CANCEL_ACTION_ROW] } },
+      );
+      return true;
+    }
+    pendingAdminAction.delete(adminUserId);
+    pendingForwardByAdmin.set(adminUserId, {
+      sourceChatId: action.sourceChatId,
+      sourceTitle: action.sourceTitle,
+      lastMessageId: action.lastMessageId,
+      createdAt: Date.now(),
+    });
+
+    const dbChannelId = await getConfiguredDbChannelId();
+    const kb: TelegramInlineKeyboardButton[][] = [];
+    if (dbChannelId && dbChannelId !== action.sourceChatId) {
+      kb.push([
+        {
+          text: `📥 Index All (1 → ${action.lastMessageId})`,
+          callback_data: `idx:all:${action.lastMessageId}`,
+        },
+      ]);
+    }
+    kb.push([
+      { text: '📁 Categories', callback_data: 'admin:categories' },
+      { text: '← Admin', callback_data: 'admin:panel' },
+    ]);
+
+    const linkedNote =
+      result.linkedPosts && result.linkedPosts > 0
+        ? `\nLinked <b>${result.linkedPosts}</b> existing posts from this channel.`
+        : '';
+
+    await sendMessage(
+      msg.chat.id,
+      `Saved category <b>${escapeHtml(result.category.name)}</b> for <b>${escapeHtml(action.sourceTitle)}</b> (<code>${escapeHtml(action.sourceChatId)}</code>).${linkedNote}`,
+      { reply_markup: { inline_keyboard: kb } },
+    );
+    return true;
+  }
+
+  if (action.type === 'cat_rename') {
+    if (!text) {
+      await sendMessage(msg.chat.id, 'Send the new category name:', {
+        reply_markup: { inline_keyboard: [CANCEL_ACTION_ROW] },
+      });
+      return true;
+    }
+    const res = await renameCategory(action.categoryId, text.slice(0, 60));
+    if (!res.ok) {
+      await sendMessage(msg.chat.id, escapeHtml(res.error || 'Could not rename category.'), {
+        reply_markup: { inline_keyboard: [CANCEL_ACTION_ROW] },
+      });
+      return true;
+    }
+    pendingAdminAction.delete(adminUserId);
+    await sendAdminCategoryDetail(msg.chat.id, action.categoryId);
+    return true;
+  }
+
+  if (action.type === 'cat_set_channel') {
+    const channelId = forwarded?.chatId || (/^-?\d+$/.test(text) ? text : null);
+    if (!channelId) {
+      await sendMessage(
+        msg.chat.id,
+        'Forward any post from the Source Channel, OR send its numeric Channel ID (e.g. <code>-1001234567890</code>):',
+        { reply_markup: { inline_keyboard: [CANCEL_ACTION_ROW] } },
+      );
+      return true;
+    }
+    const res = await setCategorySourceChannel(action.categoryId, channelId);
+    if (!res.ok) {
+      await sendMessage(msg.chat.id, escapeHtml(res.error || 'Could not update channel.'), {
+        reply_markup: { inline_keyboard: [CANCEL_ACTION_ROW] },
+      });
+      return true;
+    }
+    pendingAdminAction.delete(adminUserId);
+    const linkedNote =
+      res.linkedPosts && res.linkedPosts > 0
+        ? `\nLinked <b>${res.linkedPosts}</b> existing posts from this channel.`
+        : '';
+    await sendMessage(
+      msg.chat.id,
+      `Updated Source Channel to <code>${escapeHtml(channelId)}</code>${
+        forwarded ? ` (${escapeHtml(forwarded.title)})` : ''
+      }.${linkedNote}`,
+      {
+        reply_markup: {
+          inline_keyboard: [
+            [
+              { text: '📁 Open Category', callback_data: `admin:cat_view:${action.categoryId}` },
+              { text: '← Categories', callback_data: 'admin:categories' },
+            ],
+          ],
+        },
+      },
+    );
+    return true;
+  }
+
+  if (action.type === 'cat_index_range') {
+    if (forwarded) {
+      pendingAdminAction.delete(adminUserId);
+      return false;
+    }
+    const nums = text.split(/[\s,\-–]+/).map((p) => Number.parseInt(p.trim(), 10));
+    const startId = nums[0];
+    const endId = nums[1];
+    if (!Number.isInteger(startId) || !Number.isInteger(endId) || startId <= 0 || endId < startId) {
+      await sendMessage(
+        msg.chat.id,
+        `Forward the <b>last post</b> from <b>${escapeHtml(action.categoryName)}</b>'s source channel, OR type a message range like <code>1 250</code>.`,
+        { reply_markup: { inline_keyboard: [CANCEL_ACTION_ROW] } },
+      );
+      return true;
+    }
+    const dbChannelId = await getConfiguredDbChannelId();
+    if (!dbChannelId) {
+      pendingAdminAction.delete(adminUserId);
+      await sendMessage(msg.chat.id, 'Set your DB Channel first in /admin.', {
+        reply_markup: { inline_keyboard: [BACK_TO_ADMIN_ROW] },
+      });
+      return true;
+    }
+    pendingAdminAction.delete(adminUserId);
+    const res = await startSessionlessIndexJob({
+      sourceChatId: action.sourceChatId,
+      sourceTitle: action.categoryName,
+      dbChannelId,
+      adminChatId: msg.chat.id,
+      startId,
+      endId,
+      categoryId: action.categoryId,
+      categoryName: action.categoryName,
+    });
+    if (!res.ok) {
+      await sendMessage(msg.chat.id, escapeHtml(res.message), {
+        reply_markup: { inline_keyboard: [BACK_TO_ADMIN_ROW] },
+      });
+    }
+    return true;
+  }
+
+  if (action.type === 'fsub_add') {
+    const channelTarget =
+      forwarded?.chatId ||
+      (/^-?\d+$/.test(text) ? text : /^@[A-Za-z0-9_]{4,}$/.test(text) ? text : null);
+
+    if (!channelTarget) {
+      await sendMessage(
+        msg.chat.id,
+        'Forward any message from the channel here, OR send its Channel ID (e.g. <code>-1001234567890</code>) or <code>@channelusername</code>:',
+        { reply_markup: { inline_keyboard: [CANCEL_ACTION_ROW] } },
+      );
+      return true;
+    }
+
+    const gen = await generateChannelInviteLink(channelTarget, forwarded?.title);
+    if (!gen.ok || !gen.chatId || !gen.inviteLink) {
+      await sendMessage(
+        msg.chat.id,
+        `⚠️ ${escapeHtml(gen.error || 'Could not add channel.')}\n\nTry again after making the bot Admin, or cancel:`,
+        { reply_markup: { inline_keyboard: [CANCEL_ACTION_ROW] } },
+      );
+      return true;
+    }
+
+    pendingAdminAction.delete(adminUserId);
+    const saved = await upsertForceSubChannel({
+      chatId: gen.chatId,
+      title: gen.title || forwarded?.title || gen.chatId,
+      inviteLink: gen.inviteLink,
+    });
+    await setSetting('force_sub_enabled', 'true');
+
+    await sendMessage(
+      msg.chat.id,
+      `<b>🔒 Force Sub Channel Added</b>\n\nChannel: <b>${escapeHtml(saved.title)}</b>\nChannel ID: <code>${escapeHtml(saved.chat_id)}</code>\nInvite Link: ${escapeHtml(saved.invite_link || '')}`,
+      {
+        reply_markup: {
+          inline_keyboard: [
+            [
+              { text: '🔒 Force Sub Menu', callback_data: 'admin:fsub' },
+              { text: '← Admin', callback_data: 'admin:panel' },
+            ],
+          ],
+        },
+      },
+    );
+    return true;
+  }
+
+  if (action.type === 'setlog') {
+    const channelTarget =
+      forwarded?.chatId ||
+      (/^-?\d+$/.test(text) ? text : /^@[A-Za-z0-9_]{4,}$/.test(text) ? text : null);
+
+    if (!channelTarget) {
+      await sendMessage(
+        msg.chat.id,
+        'Forward any message from your Log Channel here, OR send its Channel ID (e.g. <code>-1001234567890</code>) or <code>@channelusername</code>:',
+        { reply_markup: { inline_keyboard: [CANCEL_ACTION_ROW] } },
+      );
+      return true;
+    }
+
+    const res = await configureLogChannel(channelTarget, forwarded?.title);
+    if (!res.ok || !res.chatId) {
+      await sendMessage(
+        msg.chat.id,
+        `⚠️ ${escapeHtml(res.error || 'Could not set Log Channel.')}\n\nTry again after making the bot Admin, or cancel:`,
+        { reply_markup: { inline_keyboard: [CANCEL_ACTION_ROW] } },
+      );
+      return true;
+    }
+
+    pendingAdminAction.delete(adminUserId);
+    await sendMessage(
+      msg.chat.id,
+      `<b>📝 Log Channel Updated</b>\n\nChannel: <b>${escapeHtml(res.title || res.chatId)}</b>\nChannel ID: <code>${escapeHtml(res.chatId)}</code>\n\nA confirmation message was posted to your Log Channel.`,
+      {
+        reply_markup: {
+          inline_keyboard: [
+            [
+              { text: '📝 Log Channel Menu', callback_data: 'admin:logchannel' },
+              { text: '← Admin', callback_data: 'admin:panel' },
+            ],
+          ],
+        },
+      },
+    );
+    return true;
+  }
+
   if (action.type === 'unban_user_id') {
     const targetId = Number.parseInt(text, 10);
     if (!Number.isInteger(targetId) || targetId <= 0) {
@@ -1066,7 +1986,18 @@ async function handlePrivateMessage(msg: TelegramMessage): Promise<void> {
   const from = msg.from;
   if (!from) return;
 
-  await upsertBotUser(from);
+  const userRes = await upsertBotUser(from);
+  if (userRes.isNew) {
+    const startText = (msg.text || '').trim();
+    const joinSource = startText.startsWith('/start post_')
+      ? 'Website / Post Link'
+      : startText.startsWith('/start batch_')
+        ? 'Website / Bulk Link'
+        : startText.startsWith('/start')
+          ? 'Bot /start'
+          : 'Bot Message';
+    void sendNewUserLog(from, joinSource);
+  }
 
   const admin = isAdmin(from.id);
   if (!admin && (await isUserBanned(from.id))) {
@@ -1083,11 +2014,17 @@ async function handlePrivateMessage(msg: TelegramMessage): Promise<void> {
     }
   }
 
-  // Admin forwards a channel post -> offer instant sessionless indexing or DB channel setup
+  // Admin forwards a channel post -> offer instant sessionless indexing, category, force sub, log, or DB setup
   const forwarded = extractForwardedChannelInfo(msg);
   if (forwarded && admin) {
-    const dbChannelId = await getConfiguredDbChannelId();
-    const highestIndexed = await getHighestSourceMessageId(forwarded.chatId);
+    const [dbChannelId, logChannelId, highestIndexed, matchedCategory, matchedFsub] =
+      await Promise.all([
+        getConfiguredDbChannelId(),
+        getConfiguredLogChannelId(),
+        getHighestSourceMessageId(forwarded.chatId),
+        findCategoryBySourceChatId(forwarded.chatId),
+        findForceSubChannelByChatId(forwarded.chatId),
+      ]);
 
     pendingForwardByAdmin.set(from.id, {
       sourceChatId: forwarded.chatId,
@@ -1100,7 +2037,9 @@ async function handlePrivateMessage(msg: TelegramMessage): Promise<void> {
     if (dbChannelId && dbChannelId !== forwarded.chatId) {
       buttons.push([
         {
-          text: `Index All (1 → ${forwarded.messageId})`,
+          text: matchedCategory
+            ? `Index All into "${matchedCategory.name}" (1 → ${forwarded.messageId})`
+            : `Index All (1 → ${forwarded.messageId})`,
           callback_data: `idx:all:${forwarded.messageId}`,
         },
       ]);
@@ -1114,6 +2053,39 @@ async function handlePrivateMessage(msg: TelegramMessage): Promise<void> {
       }
     }
 
+    if (!matchedCategory && dbChannelId !== forwarded.chatId) {
+      buttons.push([
+        {
+          text: '📁 Save Channel as New Category',
+          callback_data: 'idx:savecat',
+        },
+      ]);
+    }
+
+    buttons.push([
+      matchedFsub
+        ? {
+            text: '🔓 Remove from Force Subscribe',
+            callback_data: `idx:rmfsub:${forwarded.chatId}`,
+          }
+        : {
+            text: '🔒 Add as Force Subscribe Channel',
+            callback_data: 'idx:addfsub',
+          },
+    ]);
+
+    buttons.push([
+      logChannelId === forwarded.chatId
+        ? {
+            text: '🗑 Unset as Log Channel',
+            callback_data: 'admin:clearlog',
+          }
+        : {
+            text: '📝 Set as Log Channel',
+            callback_data: 'idx:setlog',
+          },
+    ]);
+
     buttons.push([
       {
         text: 'Use This Channel as DB Channel',
@@ -1121,6 +2093,12 @@ async function handlePrivateMessage(msg: TelegramMessage): Promise<void> {
       },
     ]);
     buttons.push([{ text: 'Cancel', callback_data: 'idx:cancel' }]);
+
+    const catLine = matchedCategory
+      ? `\nCategory: <b>${escapeHtml(matchedCategory.name)}</b>`
+      : '';
+    const fsubLine = matchedFsub ? '\nForce Sub: <b>Active</b>' : '';
+    const logLine = logChannelId === forwarded.chatId ? '\nLog Channel: <b>Active</b>' : '';
 
     const note =
       !dbChannelId
@@ -1131,7 +2109,7 @@ async function handlePrivateMessage(msg: TelegramMessage): Promise<void> {
 
     await sendMessage(
       msg.chat.id,
-      `<b>Channel Post Detected</b>\nChannel: <b>${escapeHtml(forwarded.title)}</b>\nChannel ID: <code>${escapeHtml(forwarded.chatId)}</code>\nLast Message ID: <code>${forwarded.messageId}</code>${note}`,
+      `<b>Channel Post Detected</b>\nChannel: <b>${escapeHtml(forwarded.title)}</b>\nChannel ID: <code>${escapeHtml(forwarded.chatId)}</code>\nLast Message ID: <code>${forwarded.messageId}</code>${catLine}${fsubLine}${logLine}${note}`,
       { reply_markup: { inline_keyboard: buttons } },
     );
     return;
@@ -1144,20 +2122,41 @@ async function handlePrivateMessage(msg: TelegramMessage): Promise<void> {
   if (text.startsWith('/start')) {
     const payload = text.split(/\s+/)[1]?.trim();
 
+    let resumeAction = 'start';
+    let postIdTarget: number | null = null;
+    let batchTokenTarget: string | null = null;
+
     if (payload?.startsWith('post_')) {
-      const postId = Number.parseInt(payload.slice(5), 10);
-      if (Number.isInteger(postId) && postId > 0) {
-        const res = await deliverPostsToTelegramUser(from.id, [postId], 'deeplink');
-        if (res.delivered === 0) {
-          await sendMessage(msg.chat.id, 'Post not found or no longer available.');
-        }
-        return;
+      const parsedId = Number.parseInt(payload.slice(5), 10);
+      if (Number.isInteger(parsedId) && parsedId > 0) {
+        postIdTarget = parsedId;
+        resumeAction = `post:${parsedId}`;
+      }
+    } else if (payload?.startsWith('batch_')) {
+      const token = payload.slice(6);
+      if (token) {
+        batchTokenTarget = token;
+        resumeAction = `batch:${token}`;
       }
     }
 
-    if (payload?.startsWith('batch_')) {
-      const token = payload.slice(6);
-      const ids = await getBulkBatch(token);
+    // Force Subscribe verification gate on /start and deep-link file requests
+    const missingFsub = await getMissingForceSubChannels(from.id);
+    if (missingFsub.length > 0) {
+      await sendForceSubPrompt(msg.chat.id, missingFsub, resumeAction);
+      return;
+    }
+
+    if (postIdTarget !== null) {
+      const res = await deliverPostsToTelegramUser(from.id, [postIdTarget], 'deeplink');
+      if (res.delivered === 0) {
+        await sendMessage(msg.chat.id, 'Post not found or no longer available.');
+      }
+      return;
+    }
+
+    if (batchTokenTarget !== null) {
+      const ids = await getBulkBatch(batchTokenTarget);
       if (!ids || ids.length === 0) {
         await sendMessage(msg.chat.id, 'This batch link has expired or is invalid.');
         return;
@@ -1473,6 +2472,128 @@ async function handlePrivateMessage(msg: TelegramMessage): Promise<void> {
     return;
   }
 
+  if (text === '/categories') {
+    if (!admin) return;
+    await sendAdminCategoriesMenu(msg.chat.id);
+    return;
+  }
+
+  if (text === '/fsub') {
+    if (!admin) return;
+    await sendAdminForceSubMenu(msg.chat.id);
+    return;
+  }
+
+  if (text.startsWith('/setfsub') || text.startsWith('/addfsub')) {
+    if (!admin) return;
+    const target = text.split(/\s+/)[1]?.trim();
+    if (!target) {
+      pendingAdminAction.set(from.id, { type: 'fsub_add' });
+      await sendMessage(
+        msg.chat.id,
+        '<b>🔒 Add Force Subscribe Channel</b>\n\nForward any message from the channel here, OR send its Channel ID (e.g. <code>-1001234567890</code>) or <code>@channelusername</code>.\n\n<i>Make sure the bot is an Admin in that channel with "Invite Users via Link" permission.</i>',
+        { reply_markup: { inline_keyboard: [CANCEL_ACTION_ROW] } },
+      );
+      return;
+    }
+    if (!/^-?\d+$/.test(target) && !/^@[A-Za-z0-9_]{4,}$/.test(target)) {
+      await sendMessage(
+        msg.chat.id,
+        'Usage: <code>/setfsub -1001234567890</code> or <code>/setfsub @channelusername</code>\nOr send <code>/setfsub</code> and forward a channel message.',
+      );
+      return;
+    }
+    const gen = await generateChannelInviteLink(target);
+    if (!gen.ok || !gen.chatId || !gen.inviteLink) {
+      await sendMessage(msg.chat.id, `⚠️ ${escapeHtml(gen.error || 'Could not add channel.')}`);
+      return;
+    }
+    const saved = await upsertForceSubChannel({
+      chatId: gen.chatId,
+      title: gen.title || gen.chatId,
+      inviteLink: gen.inviteLink,
+    });
+    await setSetting('force_sub_enabled', 'true');
+    await sendMessage(
+      msg.chat.id,
+      `<b>🔒 Force Sub Channel Added</b>\n\nChannel: <b>${escapeHtml(saved.title)}</b>\nChannel ID: <code>${escapeHtml(saved.chat_id)}</code>\nInvite Link: ${escapeHtml(saved.invite_link || '')}`,
+      {
+        reply_markup: {
+          inline_keyboard: [[{ text: '🔒 Manage Force Sub', callback_data: 'admin:fsub' }]],
+        },
+      },
+    );
+    return;
+  }
+
+  if (text.startsWith('/delfsub') || text.startsWith('/rmfsub')) {
+    if (!admin) return;
+    const idArg = text.split(/\s+/)[1]?.trim();
+    if (!idArg) {
+      await sendAdminForceSubMenu(msg.chat.id);
+      return;
+    }
+    if (!/^-?\d+$/.test(idArg)) {
+      await sendMessage(msg.chat.id, 'Usage: <code>/delfsub -1001234567890</code> (or use <code>/fsub</code>)');
+      return;
+    }
+    const removed = await deleteForceSubChannelByChatId(idArg);
+    await sendMessage(
+      msg.chat.id,
+      removed
+        ? `Removed Force Sub channel <code>${escapeHtml(idArg)}</code>.`
+        : `Channel <code>${escapeHtml(idArg)}</code> was not in Force Sub list.`,
+    );
+    return;
+  }
+
+  if (text === '/logchannel') {
+    if (!admin) return;
+    await sendAdminLogChannelMenu(msg.chat.id);
+    return;
+  }
+
+  if (text.startsWith('/setlog')) {
+    if (!admin) return;
+    const target = text.split(/\s+/)[1]?.trim();
+    if (!target) {
+      pendingAdminAction.set(from.id, { type: 'setlog' });
+      await sendMessage(
+        msg.chat.id,
+        '<b>📝 Set Log Channel</b>\n\nForward any message from your Log Channel here, OR send its Channel ID (e.g. <code>-1001234567890</code>) or <code>@channelusername</code>.\n\n<i>Make sure the bot is an Admin in that channel with "Post Messages" permission.</i>',
+        { reply_markup: { inline_keyboard: [CANCEL_ACTION_ROW] } },
+      );
+      return;
+    }
+    if (target.toLowerCase() === 'off' || target.toLowerCase() === 'none') {
+      await setSetting('log_channel_id', 'none');
+      await sendMessage(msg.chat.id, 'Log Channel disabled.');
+      return;
+    }
+    if (!/^-?\d+$/.test(target) && !/^@[A-Za-z0-9_]{4,}$/.test(target)) {
+      await sendMessage(
+        msg.chat.id,
+        'Usage: <code>/setlog -1001234567890</code>, <code>/setlog @channel</code>, or <code>/setlog off</code>.\nOr send <code>/setlog</code> and forward a channel message.',
+      );
+      return;
+    }
+    const res = await configureLogChannel(target);
+    if (!res.ok || !res.chatId) {
+      await sendMessage(msg.chat.id, `⚠️ ${escapeHtml(res.error || 'Could not set Log Channel.')}`);
+      return;
+    }
+    await sendMessage(
+      msg.chat.id,
+      `<b>📝 Log Channel Updated</b>\n\nChannel: <b>${escapeHtml(res.title || res.chatId)}</b>\nChannel ID: <code>${escapeHtml(res.chatId)}</code>`,
+      {
+        reply_markup: {
+          inline_keyboard: [[{ text: '📝 Manage Log Channel', callback_data: 'admin:logchannel' }]],
+        },
+      },
+    );
+    return;
+  }
+
   // Any non-command text triggers instant catalog search!
   if (!text.startsWith('/')) {
     await sendSearchPage(msg.chat.id, text, 1);
@@ -1483,24 +2604,32 @@ async function handleChannelPost(post: TelegramMessage): Promise<void> {
   const autoIndex = await isAutoIndexEnabled();
   if (!autoIndex || !isIndexableChannelPost(post)) return;
 
-  const dbChannelId = await getConfiguredDbChannelId();
-  const sourceChannelId = await getConfiguredSourceChannelId();
   const chatIdStr = String(post.chat.id);
+  const [dbChannelId, defaultSourceChannelId, matchedCategory] = await Promise.all([
+    getConfiguredDbChannelId(),
+    getConfiguredSourceChannelId(),
+    findCategoryBySourceChatId(chatIdStr),
+  ]);
 
-  // Case 1: New post published directly in the Source Channel -> forward to DB Channel & save
-  if (sourceChannelId && chatIdStr === sourceChannelId && dbChannelId && dbChannelId !== sourceChannelId) {
+  // Case 1: New post published in ANY configured category Source Channel OR default Source Channel
+  const isTrackedSource =
+    Boolean(matchedCategory) ||
+    Boolean(defaultSourceChannelId && chatIdStr === defaultSourceChannelId);
+
+  if (isTrackedSource && dbChannelId && dbChannelId !== chatIdStr) {
     try {
-      const forwarded = await forwardMessage(dbChannelId, sourceChannelId, post.message_id);
+      const forwarded = await forwardMessage(dbChannelId, chatIdStr, post.message_id);
       const parsed = parseTelegramChannelPost(forwarded, post.message_id);
       await upsertPost({
         title: parsed.title,
         caption: parsed.caption,
         thumbnailFileId: parsed.thumbnailFileId,
         videoLink: parsed.videoLink,
-        sourceChatId: sourceChannelId,
+        sourceChatId: chatIdStr,
         sourceMessageId: post.message_id,
         dbChatId: dbChannelId,
         dbMessageId: forwarded.message_id,
+        categoryId: matchedCategory?.id ?? null,
       });
     } catch (err) {
       console.error('Auto-index from source channel failed:', err);
@@ -1534,7 +2663,10 @@ async function handleCallbackQuery(query: TelegramCallbackQuery): Promise<void> 
   const chatId = query.message?.chat.id || userId;
   const messageId = query.message?.message_id;
 
-  await upsertBotUser(query.from);
+  const cbUserRes = await upsertBotUser(query.from);
+  if (cbUserRes.isNew) {
+    void sendNewUserLog(query.from, 'Bot Callback');
+  }
 
   const admin = isAdmin(userId);
   if (!admin && (await isUserBanned(userId))) {
@@ -1542,8 +2674,74 @@ async function handleCallbackQuery(query: TelegramCallbackQuery): Promise<void> 
     return;
   }
 
+  if (data.startsWith('fsub:check:')) {
+    const resumeAction = data.slice('fsub:check:'.length);
+    const missing = await getMissingForceSubChannels(userId);
+    if (missing.length > 0) {
+      await answerCallbackQuery(
+        query.id,
+        'You have not joined all required channels yet. Please join and tap Verify again.',
+        true,
+      ).catch(() => {});
+      await sendForceSubPrompt(chatId, missing, resumeAction, messageId);
+      return;
+    }
+
+    await answerCallbackQuery(query.id, 'Verified!').catch(() => {});
+    if (messageId) {
+      await editMessageText(chatId, messageId, '✅ <b>Verified!</b> Thank you for joining.').catch(
+        () => {},
+      );
+    }
+
+    if (resumeAction.startsWith('post:')) {
+      const postId = Number.parseInt(resumeAction.slice('post:'.length), 10);
+      if (Number.isInteger(postId) && postId > 0) {
+        const res = await deliverPostsToTelegramUser(userId, [postId], 'deeplink');
+        if (res.delivered === 0) {
+          await sendMessage(chatId, 'Post not found or no longer available.');
+        }
+      }
+      return;
+    }
+
+    if (resumeAction.startsWith('batch:')) {
+      const token = resumeAction.slice('batch:'.length);
+      const ids = await getBulkBatch(token);
+      if (!ids || ids.length === 0) {
+        await sendMessage(chatId, 'This batch link has expired or is invalid.');
+        return;
+      }
+      await sendMessage(chatId, `Sending <b>${ids.length}</b> selected posts...`);
+      const res = await deliverPostsToTelegramUser(userId, ids, 'deeplink');
+      if (res.failed > 0) {
+        await sendMessage(
+          chatId,
+          `Delivered <b>${res.delivered}</b> posts (${res.failed} unavailable).`,
+        );
+      }
+      return;
+    }
+
+    await sendMessage(
+      chatId,
+      'Send any keyword to search posts, or open the catalog Mini App below.',
+      { reply_markup: buildMiniAppMarkup() },
+    );
+    return;
+  }
+
   if (data.startsWith('get:')) {
     const postId = Number.parseInt(data.slice(4), 10);
+    const missingFsub = await getMissingForceSubChannels(userId);
+    if (missingFsub.length > 0) {
+      await answerCallbackQuery(query.id, 'Please join our required channel(s) first.', true).catch(
+        () => {},
+      );
+      await sendForceSubPrompt(chatId, missingFsub, `post:${postId}`);
+      return;
+    }
+
     const post = await getPostById(postId);
     if (!post) {
       await answerCallbackQuery(query.id, 'Post not found.', true).catch(() => {});
@@ -1924,6 +3122,473 @@ async function handleCallbackQuery(query: TelegramCallbackQuery): Promise<void> 
       return;
     }
 
+    if (data === 'admin:categories') {
+      pendingAdminAction.delete(userId);
+      await answerCallbackQuery(query.id).catch(() => {});
+      await sendAdminCategoriesMenu(chatId, messageId);
+      return;
+    }
+
+    if (data === 'admin:cat_add') {
+      pendingAdminAction.set(userId, { type: 'cat_add_name' });
+      await answerCallbackQuery(query.id).catch(() => {});
+      if (messageId) {
+        await editMessageText(
+          chatId,
+          messageId,
+          '<b>➕ Add New Category</b>\n\nSend the <b>category name</b> (e.g. <code>Movies</code>, <code>Anime</code>, <code>Exclusive</code>):',
+          {
+            reply_markup: {
+              inline_keyboard: [
+                [{ text: '← Back to Categories', callback_data: 'admin:categories' }],
+              ],
+            },
+          },
+        ).catch(() => {});
+      }
+      return;
+    }
+
+    if (data.startsWith('admin:cat_view:')) {
+      const catId = Number.parseInt(data.slice('admin:cat_view:'.length), 10);
+      pendingAdminAction.delete(userId);
+      await answerCallbackQuery(query.id).catch(() => {});
+      await sendAdminCategoryDetail(chatId, catId, messageId);
+      return;
+    }
+
+    if (data.startsWith('admin:cat_rename:')) {
+      const catId = Number.parseInt(data.slice('admin:cat_rename:'.length), 10);
+      const cat = await getCategoryById(catId);
+      if (!cat) {
+        await answerCallbackQuery(query.id, 'Category not found', true).catch(() => {});
+        await sendAdminCategoriesMenu(chatId, messageId);
+        return;
+      }
+      pendingAdminAction.set(userId, { type: 'cat_rename', categoryId: catId });
+      await answerCallbackQuery(query.id).catch(() => {});
+      if (messageId) {
+        await editMessageText(
+          chatId,
+          messageId,
+          `<b>✏️ Rename Category</b>\n\nCurrent name: <b>${escapeHtml(cat.name)}</b>\n\nSend the new category name:`,
+          {
+            reply_markup: {
+              inline_keyboard: [
+                [{ text: '✖ Cancel', callback_data: `admin:cat_view:${catId}` }],
+              ],
+            },
+          },
+        ).catch(() => {});
+      }
+      return;
+    }
+
+    if (data.startsWith('admin:cat_setchan:')) {
+      const catId = Number.parseInt(data.slice('admin:cat_setchan:'.length), 10);
+      const cat = await getCategoryById(catId);
+      if (!cat) {
+        await answerCallbackQuery(query.id, 'Category not found', true).catch(() => {});
+        await sendAdminCategoriesMenu(chatId, messageId);
+        return;
+      }
+      pendingAdminAction.set(userId, { type: 'cat_set_channel', categoryId: catId });
+      await answerCallbackQuery(query.id).catch(() => {});
+      if (messageId) {
+        await editMessageText(
+          chatId,
+          messageId,
+          `<b>📡 Set Source Channel for "${escapeHtml(cat.name)}"</b>\n\nForward any post from the Source Channel here, OR send its Channel ID (e.g. <code>-1001234567890</code>):`,
+          {
+            reply_markup: {
+              inline_keyboard: [
+                [{ text: '✖ Cancel', callback_data: `admin:cat_view:${catId}` }],
+              ],
+            },
+          },
+        ).catch(() => {});
+      }
+      return;
+    }
+
+    if (data.startsWith('admin:cat_index:')) {
+      const catId = Number.parseInt(data.slice('admin:cat_index:'.length), 10);
+      const cat = await getCategoryById(catId);
+      if (!cat || !cat.source_chat_id) {
+        await answerCallbackQuery(query.id, 'Set a Source Channel first.', true).catch(() => {});
+        await sendAdminCategoryDetail(chatId, catId, messageId);
+        return;
+      }
+      const highest = await getHighestSourceMessageId(cat.source_chat_id);
+      pendingAdminAction.set(userId, {
+        type: 'cat_index_range',
+        categoryId: cat.id,
+        categoryName: cat.name,
+        sourceChatId: cat.source_chat_id,
+      });
+      await answerCallbackQuery(query.id).catch(() => {});
+      if (messageId) {
+        await editMessageText(
+          chatId,
+          messageId,
+          [
+            `<b>📥 Index Category: ${escapeHtml(cat.name)}</b>`,
+            '',
+            `Source Channel: <code>${escapeHtml(cat.source_chat_id)}</code>`,
+            highest > 0 ? `Highest indexed msg ID: <code>${highest}</code>` : '',
+            '',
+            'Forward the <b>last post</b> from this Source Channel right now, OR type a message range like <code>1 250</code>.',
+          ]
+            .filter(Boolean)
+            .join('\n'),
+          {
+            reply_markup: {
+              inline_keyboard: [
+                [{ text: '✖ Cancel', callback_data: `admin:cat_view:${cat.id}` }],
+              ],
+            },
+          },
+        ).catch(() => {});
+      }
+      return;
+    }
+
+    if (data.startsWith('admin:cat_delete:')) {
+      const catId = Number.parseInt(data.slice('admin:cat_delete:'.length), 10);
+      const cat = await getCategoryById(catId);
+      if (!cat) {
+        await answerCallbackQuery(query.id, 'Category not found', true).catch(() => {});
+        await sendAdminCategoriesMenu(chatId, messageId);
+        return;
+      }
+      await answerCallbackQuery(query.id).catch(() => {});
+      if (messageId) {
+        await editMessageText(
+          chatId,
+          messageId,
+          `<b>🗑 Delete Category "${escapeHtml(cat.name)}"</b>\n\nThis category currently has <b>${cat.post_count}</b> indexed posts.\nChoose what you want to delete:`,
+          {
+            reply_markup: {
+              inline_keyboard: [
+                [
+                  {
+                    text: '🗑 Delete Category Only (Keep Videos)',
+                    callback_data: `admin:cat_confirm_del:${cat.id}:only`,
+                  },
+                ],
+                [
+                  {
+                    text: '🔥 Delete Category + Its Videos',
+                    callback_data: `admin:cat_confirm_del:${cat.id}:withposts`,
+                  },
+                ],
+                [{ text: 'Cancel', callback_data: `admin:cat_view:${cat.id}` }],
+              ],
+            },
+          },
+        ).catch(() => {});
+      }
+      return;
+    }
+
+    if (data.startsWith('admin:cat_confirm_del:')) {
+      const rest = data.slice('admin:cat_confirm_del:'.length);
+      const [idStr, mode = 'only'] = rest.split(':');
+      const catId = Number.parseInt(idStr || '', 10);
+      const res = await deleteCategory(catId, mode === 'withposts');
+      await answerCallbackQuery(
+        query.id,
+        res.deleted ? 'Category deleted' : 'Category not found',
+      ).catch(() => {});
+      await sendAdminCategoriesMenu(chatId, messageId);
+      return;
+    }
+
+    if (data === 'admin:fsub') {
+      pendingAdminAction.delete(userId);
+      await answerCallbackQuery(query.id).catch(() => {});
+      await sendAdminForceSubMenu(chatId, messageId);
+      return;
+    }
+
+    if (data === 'admin:fsub_toggle') {
+      const current = await isForceSubEnabled();
+      await setSetting('force_sub_enabled', current ? 'false' : 'true');
+      await answerCallbackQuery(
+        query.id,
+        `Force Subscribe ${current ? 'OFF' : 'ON'}`,
+      ).catch(() => {});
+      await sendAdminForceSubMenu(chatId, messageId);
+      return;
+    }
+
+    if (data === 'admin:fsub_add') {
+      pendingAdminAction.set(userId, { type: 'fsub_add' });
+      await answerCallbackQuery(query.id).catch(() => {});
+      if (messageId) {
+        await editMessageText(
+          chatId,
+          messageId,
+          '<b>🔒 Add Force Subscribe Channel</b>\n\nForward any message from the channel here, OR send its Channel ID (e.g. <code>-1001234567890</code>) or <code>@channelusername</code>.\n\n<i>Make sure the bot is an Admin in that channel with "Invite Users via Link" permission.</i>',
+          {
+            reply_markup: {
+              inline_keyboard: [[{ text: '← Force Sub', callback_data: 'admin:fsub' }]],
+            },
+          },
+        ).catch(() => {});
+      }
+      return;
+    }
+
+    if (data.startsWith('admin:fsub_view:')) {
+      const rowId = Number.parseInt(data.slice('admin:fsub_view:'.length), 10);
+      pendingAdminAction.delete(userId);
+      await answerCallbackQuery(query.id).catch(() => {});
+      await sendAdminForceSubDetail(chatId, rowId, messageId);
+      return;
+    }
+
+    if (data.startsWith('admin:fsub_regen:')) {
+      const rowId = Number.parseInt(data.slice('admin:fsub_regen:'.length), 10);
+      const ch = await getForceSubChannelById(rowId);
+      if (!ch) {
+        await answerCallbackQuery(query.id, 'Channel not found', true).catch(() => {});
+        await sendAdminForceSubMenu(chatId, messageId);
+        return;
+      }
+      const gen = await generateChannelInviteLink(ch.chat_id, ch.title);
+      if (!gen.ok || !gen.inviteLink) {
+        await answerCallbackQuery(
+          query.id,
+          gen.error?.slice(0, 180) || 'Failed to generate link',
+          true,
+        ).catch(() => {});
+        return;
+      }
+      await updateForceSubInviteLink(ch.id, gen.inviteLink, gen.title);
+      await answerCallbackQuery(query.id, 'New invite link generated!').catch(() => {});
+      await sendAdminForceSubDetail(chatId, ch.id, messageId);
+      return;
+    }
+
+    if (data.startsWith('admin:fsub_del:')) {
+      const rowId = Number.parseInt(data.slice('admin:fsub_del:'.length), 10);
+      const deleted = await deleteForceSubChannelById(rowId);
+      await answerCallbackQuery(
+        query.id,
+        deleted ? 'Force Sub channel removed' : 'Channel not found',
+      ).catch(() => {});
+      await sendAdminForceSubMenu(chatId, messageId);
+      return;
+    }
+
+    if (data === 'idx:addfsub') {
+      const target = pendingForwardByAdmin.get(userId);
+      if (!target) {
+        await answerCallbackQuery(query.id, 'Forward expired. Forward again.', true).catch(
+          () => {},
+        );
+        return;
+      }
+      const gen = await generateChannelInviteLink(target.sourceChatId, target.sourceTitle);
+      if (!gen.ok || !gen.chatId || !gen.inviteLink) {
+        await answerCallbackQuery(
+          query.id,
+          'Bot must be Admin with Invite Link permission in this channel.',
+          true,
+        ).catch(() => {});
+        if (messageId) {
+          await editMessageText(
+            chatId,
+            messageId,
+            `⚠️ ${escapeHtml(gen.error || 'Could not add Force Sub channel.')}`,
+            { reply_markup: { inline_keyboard: [BACK_TO_ADMIN_ROW] } },
+          ).catch(() => {});
+        }
+        return;
+      }
+      const saved = await upsertForceSubChannel({
+        chatId: gen.chatId,
+        title: gen.title || target.sourceTitle,
+        inviteLink: gen.inviteLink,
+      });
+      await setSetting('force_sub_enabled', 'true');
+      await answerCallbackQuery(query.id, 'Added to Force Subscribe!').catch(() => {});
+      if (messageId) {
+        await editMessageText(
+          chatId,
+          messageId,
+          `<b>🔒 Added to Force Subscribe</b>\n\nChannel: <b>${escapeHtml(saved.title)}</b>\nChannel ID: <code>${escapeHtml(saved.chat_id)}</code>\nInvite Link: ${escapeHtml(saved.invite_link || '')}`,
+          {
+            reply_markup: {
+              inline_keyboard: [
+                [
+                  { text: '🔒 Force Sub Menu', callback_data: 'admin:fsub' },
+                  { text: '← Admin', callback_data: 'admin:panel' },
+                ],
+              ],
+            },
+          },
+        ).catch(() => {});
+      }
+      return;
+    }
+
+    if (data.startsWith('idx:rmfsub:')) {
+      const targetChatId = data.slice('idx:rmfsub:'.length);
+      const removed = await deleteForceSubChannelByChatId(targetChatId);
+      await answerCallbackQuery(
+        query.id,
+        removed ? 'Removed from Force Subscribe' : 'Not in Force Subscribe',
+      ).catch(() => {});
+      if (messageId) {
+        await editMessageText(
+          chatId,
+          messageId,
+          removed
+            ? `🔓 Removed <code>${escapeHtml(targetChatId)}</code> from Force Subscribe.`
+            : 'Channel was not in Force Subscribe.',
+          {
+            reply_markup: {
+              inline_keyboard: [
+                [
+                  { text: '🔒 Force Sub Menu', callback_data: 'admin:fsub' },
+                  { text: '← Admin', callback_data: 'admin:panel' },
+                ],
+              ],
+            },
+          },
+        ).catch(() => {});
+      }
+      return;
+    }
+
+    if (data === 'admin:logchannel') {
+      pendingAdminAction.delete(userId);
+      await answerCallbackQuery(query.id).catch(() => {});
+      await sendAdminLogChannelMenu(chatId, messageId);
+      return;
+    }
+
+    if (data === 'admin:setlog') {
+      pendingAdminAction.set(userId, { type: 'setlog' });
+      await answerCallbackQuery(query.id).catch(() => {});
+      if (messageId) {
+        await editMessageText(
+          chatId,
+          messageId,
+          '<b>📝 Set Log Channel</b>\n\nForward any message from your Log Channel here, OR send its Channel ID (e.g. <code>-1001234567890</code>) or <code>@channelusername</code>.\n\n<i>Make sure the bot is an Admin in that channel with "Post Messages" permission.</i>',
+          {
+            reply_markup: {
+              inline_keyboard: [[{ text: '← Log Channel', callback_data: 'admin:logchannel' }]],
+            },
+          },
+        ).catch(() => {});
+      }
+      return;
+    }
+
+    if (data === 'admin:testlog') {
+      const logChannelId = await getConfiguredLogChannelId();
+      if (!logChannelId) {
+        await answerCallbackQuery(query.id, 'Log Channel is not set.', true).catch(() => {});
+        return;
+      }
+      try {
+        await sendMessage(
+          logChannelId,
+          `🧪 <b>Test Log Message</b>\nTriggered by admin <code>${userId}</code>.\nTime: <code>${formatLogTimestamp()}</code>`,
+        );
+        await answerCallbackQuery(query.id, 'Test log sent!').catch(() => {});
+      } catch {
+        await answerCallbackQuery(
+          query.id,
+          'Failed to post! Check bot admin permissions in Log Channel.',
+          true,
+        ).catch(() => {});
+      }
+      return;
+    }
+
+    if (data === 'admin:clearlog') {
+      await setSetting('log_channel_id', 'none');
+      await answerCallbackQuery(query.id, 'Log Channel disabled').catch(() => {});
+      await sendAdminLogChannelMenu(chatId, messageId);
+      return;
+    }
+
+    if (data === 'idx:setlog') {
+      const target = pendingForwardByAdmin.get(userId);
+      if (!target) {
+        await answerCallbackQuery(query.id, 'Forward expired. Forward again.', true).catch(
+          () => {},
+        );
+        return;
+      }
+      const res = await configureLogChannel(target.sourceChatId, target.sourceTitle);
+      if (!res.ok || !res.chatId) {
+        await answerCallbackQuery(
+          query.id,
+          'Bot needs Post Messages permission in this channel.',
+          true,
+        ).catch(() => {});
+        if (messageId) {
+          await editMessageText(
+            chatId,
+            messageId,
+            `⚠️ ${escapeHtml(res.error || 'Could not set Log Channel.')}`,
+            { reply_markup: { inline_keyboard: [BACK_TO_ADMIN_ROW] } },
+          ).catch(() => {});
+        }
+        return;
+      }
+      await answerCallbackQuery(query.id, 'Log Channel saved!').catch(() => {});
+      if (messageId) {
+        await editMessageText(
+          chatId,
+          messageId,
+          `<b>📝 Log Channel Set</b>\n\nChannel: <b>${escapeHtml(res.title || target.sourceTitle)}</b>\nChannel ID: <code>${escapeHtml(res.chatId)}</code>\n\nNew user joins and file deliveries will now be posted there.`,
+          {
+            reply_markup: {
+              inline_keyboard: [
+                [
+                  { text: '📝 Log Channel Menu', callback_data: 'admin:logchannel' },
+                  { text: '← Admin', callback_data: 'admin:panel' },
+                ],
+              ],
+            },
+          },
+        ).catch(() => {});
+      }
+      return;
+    }
+
+    if (data === 'idx:savecat') {
+      const target = pendingForwardByAdmin.get(userId);
+      if (!target) {
+        await answerCallbackQuery(query.id, 'Forward expired. Forward again.', true).catch(
+          () => {},
+        );
+        return;
+      }
+      pendingAdminAction.set(userId, {
+        type: 'cat_from_forward',
+        sourceChatId: target.sourceChatId,
+        sourceTitle: target.sourceTitle,
+        lastMessageId: target.lastMessageId,
+      });
+      await answerCallbackQuery(query.id).catch(() => {});
+      if (messageId) {
+        await editMessageText(
+          chatId,
+          messageId,
+          `<b>📁 Save Channel as Category</b>\n\nChannel: <b>${escapeHtml(target.sourceTitle)}</b> (<code>${escapeHtml(target.sourceChatId)}</code>)\n\nSend the <b>category name</b> to display on the website:`,
+          { reply_markup: { inline_keyboard: [CANCEL_ACTION_ROW] } },
+        ).catch(() => {});
+      }
+      return;
+    }
+
     if (data === 'admin:confirm_clear') {
       const count = await clearAllPosts();
       await answerCallbackQuery(query.id, `Cleared ${count} posts`).catch(() => {});
@@ -1974,6 +3639,8 @@ async function handleCallbackQuery(query: TelegramCallbackQuery): Promise<void> 
         return;
       }
 
+      const matchedCategory = await findCategoryBySourceChatId(target.sourceChatId);
+
       let startId = 1;
       let endId = target.lastMessageId;
       if (data.startsWith('idx:new:')) {
@@ -1987,7 +3654,9 @@ async function handleCallbackQuery(query: TelegramCallbackQuery): Promise<void> 
         await editMessageText(
           chatId,
           messageId,
-          `Queued indexing for <b>${escapeHtml(target.sourceTitle)}</b> (${startId} → ${endId}).`,
+          `Queued indexing for <b>${escapeHtml(target.sourceTitle)}</b>${
+            matchedCategory ? ` (Category: <b>${escapeHtml(matchedCategory.name)}</b>)` : ''
+          } (${startId} → ${endId}).`,
         ).catch(() => {});
       }
 
@@ -1998,6 +3667,8 @@ async function handleCallbackQuery(query: TelegramCallbackQuery): Promise<void> 
         adminChatId: chatId,
         startId,
         endId,
+        categoryId: matchedCategory?.id ?? null,
+        categoryName: matchedCategory?.name ?? null,
       });
 
       if (!res.ok) {

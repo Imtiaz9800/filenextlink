@@ -5,12 +5,15 @@ export interface CfEnv {
   DATABASE_URL?: string;
   BOT_TOKEN?: string;
   BOT_USERNAME?: string;
+  ADMIN_IDS?: string;
+  LOG_CHANNEL_ID?: string;
 }
 
 export interface CfPagesContext {
   request: Request;
   env: CfEnv;
   params: Record<string, string | string[]>;
+  waitUntil?: (promise: Promise<unknown>) => void;
 }
 
 export interface CfTelegramUser {
@@ -60,6 +63,8 @@ export function toCatalogPost(row: DbPostRecord): CatalogPost {
     title: String(row.title),
     thumbnailUrl: thumbUrl,
     hasVideoLink: Boolean(row.video_link),
+    categoryId: row.category_id ? Number(row.category_id) : null,
+    categoryName: row.category_name || null,
     createdAt:
       typeof row.created_at === 'string'
         ? row.created_at
@@ -212,15 +217,145 @@ export async function verifyTelegramInitData(
   }
 }
 
-export async function upsertBotUserCf(sql: NeonSql, user: CfTelegramUser): Promise<void> {
-  await sql`
+export async function upsertBotUserCf(
+  sql: NeonSql,
+  user: CfTelegramUser,
+): Promise<{ isNew: boolean }> {
+  const rows = (await sql`
     INSERT INTO bot_users (telegram_id, username, first_name, last_active_at)
     VALUES (${String(user.id)}, ${user.username || null}, ${user.first_name || null}, NOW())
     ON CONFLICT (telegram_id) DO UPDATE SET
       username = COALESCE(EXCLUDED.username, bot_users.username),
       first_name = COALESCE(EXCLUDED.first_name, bot_users.first_name),
       last_active_at = NOW()
-  `;
+    RETURNING (xmax = 0) AS is_new
+  `) as Array<{ is_new: boolean }>;
+  return { isNew: Boolean(rows[0]?.is_new) };
+}
+
+function normalizeOptionalChannelId(raw?: string | null): string | null {
+  const cleaned = (raw || '').trim();
+  if (!cleaned) return null;
+  const lower = cleaned.toLowerCase();
+  if (lower === 'none' || lower === 'off') return null;
+  return cleaned;
+}
+
+export async function getConfiguredLogChannelIdCf(
+  sql: NeonSql,
+  env: CfEnv,
+): Promise<string | null> {
+  try {
+    const rows = (await sql`
+      SELECT value FROM bot_settings WHERE key = 'log_channel_id' LIMIT 1
+    `) as Array<{ value: string }>;
+    if (rows[0]?.value !== undefined) {
+      return normalizeOptionalChannelId(rows[0].value);
+    }
+  } catch {
+    // Fallback to env var if table query fails
+  }
+  return normalizeOptionalChannelId(env.LOG_CHANNEL_ID);
+}
+
+function formatLogTimestampCf(): string {
+  return new Date().toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
+}
+
+function formatUserDisplayCf(user: CfTelegramUser): string {
+  const fullName = [user.first_name, user.last_name].filter(Boolean).join(' ').trim();
+  const namePart = fullName ? `<b>${escapeHtml(fullName)}</b>` : '<b>Unknown</b>';
+  const usernamePart = user.username ? ` (@${escapeHtml(user.username)})` : '';
+  return `${namePart}${usernamePart} · <code>${user.id}</code>`;
+}
+
+export async function sendNewUserLogCf(
+  botToken: string,
+  sql: NeonSql,
+  env: CfEnv,
+  user: CfTelegramUser,
+  source = 'Mini App',
+): Promise<void> {
+  try {
+    const logChannelId = await getConfiguredLogChannelIdCf(sql, env);
+    if (!logChannelId) return;
+
+    const fullName =
+      [user.first_name, user.last_name].filter(Boolean).join(' ').trim() || 'Unknown';
+    const lines = [
+      '<b>👤 New User Joined</b> #NewUser',
+      '',
+      `Name: <b>${escapeHtml(fullName)}</b>`,
+      `Username: ${user.username ? `@${escapeHtml(user.username)}` : '<i>None</i>'}`,
+      `User ID: <code>${user.id}</code>`,
+      `Source: <code>${escapeHtml(source)}</code>`,
+      `Time: <code>${formatLogTimestampCf()}</code>`,
+    ];
+
+    await tgCall(botToken, 'sendMessage', {
+      chat_id: logChannelId,
+      text: lines.join('\n'),
+      parse_mode: 'HTML',
+      disable_web_page_preview: true,
+    }).catch(() => {});
+  } catch {
+    // Logging must never disrupt user flows
+  }
+}
+
+export async function sendFileDeliveryLogCf(
+  botToken: string,
+  sql: NeonSql,
+  env: CfEnv,
+  params: {
+    user: CfTelegramUser;
+    posts: Array<{ id: number; title: string }>;
+    via?: 'miniapp' | 'bot' | 'deeplink';
+  },
+): Promise<void> {
+  if (params.posts.length === 0) return;
+  try {
+    const logChannelId = await getConfiguredLogChannelIdCf(sql, env);
+    if (!logChannelId) return;
+
+    const via = params.via || 'miniapp';
+    const viaLabel =
+      via === 'miniapp'
+        ? 'Mini App'
+        : via === 'deeplink'
+          ? 'Website / Deep Link'
+          : 'Bot Search';
+
+    const shownPosts = params.posts.slice(0, 8);
+    const postLines = shownPosts.map(
+      (p) =>
+        `• <code>#${p.id}</code> — ${escapeHtml(p.title.slice(0, 80))}${p.title.length > 80 ? '…' : ''}`,
+    );
+    if (params.posts.length > shownPosts.length) {
+      postLines.push(`<i>…and ${params.posts.length - shownPosts.length} more</i>`);
+    }
+
+    const lines = [
+      '<b>📦 File Delivered</b> #Delivery',
+      '',
+      `User: ${formatUserDisplayCf(params.user)}`,
+      `Via: <code>${viaLabel}</code>`,
+      `Count: <b>${params.posts.length} ${params.posts.length === 1 ? 'post' : 'posts'}</b>`,
+      '',
+      ...postLines,
+      '',
+      `Time: <code>${formatLogTimestampCf()}</code>`,
+    ];
+
+    await tgCall(botToken, 'sendMessage', {
+      chat_id: logChannelId,
+      text: lines.join('\n'),
+      parse_mode: 'HTML',
+      disable_web_page_preview: true,
+    }).catch(() => {});
+  } catch {
+    // Logging must never disrupt file delivery
+  }
 }
 
 export async function isUserBannedCf(sql: NeonSql, telegramUserId: number): Promise<boolean> {
@@ -275,10 +410,15 @@ export async function deliverPostsToUserCf(
   sql: NeonSql,
   telegramUserId: number,
   posts: DbPostRecord[],
-): Promise<{ delivered: number; failed: number }> {
+): Promise<{
+  delivered: number;
+  failed: number;
+  deliveredPosts: Array<{ id: number; title: string }>;
+}> {
   let delivered = 0;
   let failed = 0;
   const deliveredIds: number[] = [];
+  const deliveredPosts: Array<{ id: number; title: string }> = [];
   const sentMessageIds: number[] = [];
 
   for (let i = 0; i < posts.length; i++) {
@@ -294,6 +434,7 @@ export async function deliverPostsToUserCf(
       }
       delivered += 1;
       deliveredIds.push(Number(post.id));
+      deliveredPosts.push({ id: Number(post.id), title: String(post.title) });
     } catch {
       if (post.video_link) {
         try {
@@ -308,6 +449,7 @@ export async function deliverPostsToUserCf(
           }
           delivered += 1;
           deliveredIds.push(Number(post.id));
+          deliveredPosts.push({ id: Number(post.id), title: String(post.title) });
         } catch {
           failed += 1;
         }
@@ -368,5 +510,138 @@ export async function deliverPostsToUserCf(
     }
   }
 
-  return { delivered, failed };
+  return { delivered, failed, deliveredPosts };
+}
+
+export interface CfForceSubChannel {
+  id: number;
+  chat_id: string;
+  title: string;
+  invite_link: string | null;
+}
+
+function isAdminCf(env: CfEnv, userId: number): boolean {
+  const raw = env.ADMIN_IDS || '';
+  if (!raw) return false;
+  return raw
+    .split(',')
+    .map((p) => Number.parseInt(p.trim(), 10))
+    .includes(userId);
+}
+
+export async function getMissingForceSubChannelsCf(
+  botToken: string,
+  sql: NeonSql,
+  env: CfEnv,
+  userId: number,
+): Promise<CfForceSubChannel[]> {
+  if (isAdminCf(env, userId)) return [];
+
+  let channels: CfForceSubChannel[] = [];
+  try {
+    const [rawEnabledRows, rawChannelRows] = await Promise.all([
+      sql`SELECT value FROM bot_settings WHERE key = 'force_sub_enabled' LIMIT 1`,
+      sql`SELECT id::int, chat_id::text, title, invite_link FROM force_sub_channels ORDER BY id ASC`,
+    ]);
+    const enabledRows = rawEnabledRows as Array<{ value: string }>;
+    if (enabledRows[0]?.value === 'false') return [];
+    channels = rawChannelRows as CfForceSubChannel[];
+  } catch {
+    // Table may not exist yet before bot startup migration
+    return [];
+  }
+
+  if (channels.length === 0) return [];
+
+  const missing: CfForceSubChannel[] = [];
+  for (const ch of channels) {
+    let joined = false;
+    try {
+      const member = await tgCall<{
+        status: string;
+        is_member?: boolean;
+      }>(botToken, 'getChatMember', {
+        chat_id: ch.chat_id,
+        user_id: userId,
+      });
+      joined =
+        member.status === 'creator' ||
+        member.status === 'administrator' ||
+        member.status === 'member' ||
+        (member.status === 'restricted' && member.is_member === true);
+    } catch (err) {
+      const desc = err instanceof Error ? err.message.toLowerCase() : '';
+      if (desc.includes('user not found') || desc.includes('participant')) {
+        joined = false;
+      } else {
+        joined = true;
+      }
+    }
+
+    if (!joined) {
+      let inviteLink = ch.invite_link;
+      if (!inviteLink) {
+        try {
+          const created = await tgCall<{ invite_link?: string }>(
+            botToken,
+            'createChatInviteLink',
+            { chat_id: ch.chat_id, name: 'Force Subscribe' },
+          );
+          if (created?.invite_link) {
+            inviteLink = created.invite_link;
+            await sql`UPDATE force_sub_channels SET invite_link = ${inviteLink} WHERE id = ${ch.id}`.catch(
+              () => {},
+            );
+          }
+        } catch {
+          // Ignore invite link generation failure here
+        }
+      }
+      if (inviteLink) {
+        missing.push({ ...ch, invite_link: inviteLink });
+      }
+    }
+  }
+
+  return missing;
+}
+
+export async function sendForceSubPromptCf(
+  botToken: string,
+  chatId: number,
+  missingChannels: CfForceSubChannel[],
+  resumeAction: string,
+): Promise<void> {
+  const plural = missingChannels.length > 1;
+  const text = [
+    '<b>🔒 Join Required Channel' + (plural ? 's' : '') + '</b>',
+    '',
+    `Please join ${plural ? 'all channels' : 'our channel'} below to use the bot and receive files.`,
+    'After joining, tap <b>✅ I Joined — Verify</b>.',
+  ].join('\n');
+
+  const rows: Array<Array<{ text: string; url?: string; callback_data?: string }>> =
+    missingChannels
+      .filter((ch) => Boolean(ch.invite_link))
+      .map((ch, idx) => [
+        {
+          text: `🔗 Join ${ch.title || `Channel ${idx + 1}`}`,
+          url: ch.invite_link!,
+        },
+      ]);
+
+  rows.push([
+    {
+      text: '✅ I Joined — Verify',
+      callback_data: `fsub:check:${resumeAction}`,
+    },
+  ]);
+
+  await tgCall(botToken, 'sendMessage', {
+    chat_id: chatId,
+    text,
+    parse_mode: 'HTML',
+    disable_web_page_preview: true,
+    reply_markup: { inline_keyboard: rows },
+  });
 }

@@ -4,10 +4,14 @@ import {
   deliverPostsToUserCf,
   ensureBotUsername,
   getBotToken,
+  getMissingForceSubChannelsCf,
   getPostsByIdsCf,
   getSql,
   isUserBannedCf,
   jsonResponse,
+  sendFileDeliveryLogCf,
+  sendForceSubPromptCf,
+  sendNewUserLogCf,
   upsertBotUserCf,
   verifyTelegramInitData,
 } from '../_lib/cf';
@@ -43,13 +47,61 @@ export async function onRequestPost(context: CfPagesContext): Promise<Response> 
     const botUsername = await ensureBotUsername(context.env);
 
     if (verified && botToken) {
-      await upsertBotUserCf(sql, verified.user);
+      const runBg = (promise: Promise<unknown>) => {
+        if (context.waitUntil) {
+          context.waitUntil(promise);
+        } else {
+          void promise;
+        }
+      };
+
+      const { isNew } = await upsertBotUserCf(sql, verified.user);
+      if (isNew) {
+        runBg(sendNewUserLogCf(botToken, sql, context.env, verified.user, 'Mini App'));
+      }
       if (await isUserBannedCf(sql, verified.user.id)) {
         return jsonResponse({ error: 'Your account is restricted.' }, 403);
       }
 
+      const missingFsub = await getMissingForceSubChannelsCf(
+        botToken,
+        sql,
+        context.env,
+        verified.user.id,
+      );
+      if (missingFsub.length > 0) {
+        if (botUsername) {
+          const deepLink = `https://t.me/${encodeURIComponent(botUsername)}?start=post_${post.id}`;
+          const payload: DeliverResponse = {
+            ok: true,
+            deliveredCount: 1,
+            deepLink,
+            mode: 'deeplink',
+            message: 'Join the required channel(s) in Telegram first to unlock this file',
+          };
+          return jsonResponse(payload);
+        }
+        await sendForceSubPromptCf(
+          botToken,
+          verified.user.id,
+          missingFsub,
+          `post:${post.id}`,
+        ).catch(() => {});
+        return jsonResponse(
+          { error: 'Please join the required channel(s) in Telegram first.' },
+          403,
+        );
+      }
+
       const result = await deliverPostsToUserCf(botToken, sql, verified.user.id, [post]);
       if (result.delivered > 0) {
+        runBg(
+          sendFileDeliveryLogCf(botToken, sql, context.env, {
+            user: verified.user,
+            posts: result.deliveredPosts,
+            via: 'miniapp',
+          }),
+        );
         const payload: DeliverResponse = {
           ok: true,
           deliveredCount: result.delivered,

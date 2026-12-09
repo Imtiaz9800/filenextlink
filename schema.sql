@@ -1,6 +1,13 @@
 -- Neon.com PostgreSQL Schema for ClipVault Telegram Bot & Mini App
 -- Tables are also auto-created on startup when DATABASE_URL is configured.
 
+CREATE TABLE IF NOT EXISTS categories (
+  id SERIAL PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE,
+  source_chat_id BIGINT UNIQUE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 CREATE TABLE IF NOT EXISTS posts (
   id SERIAL PRIMARY KEY,
   title TEXT NOT NULL,
@@ -12,6 +19,7 @@ CREATE TABLE IF NOT EXISTS posts (
   source_message_id BIGINT,
   db_chat_id BIGINT NOT NULL,
   db_message_id BIGINT NOT NULL,
+  category_id INTEGER REFERENCES categories(id) ON DELETE SET NULL,
   deliver_count INTEGER NOT NULL DEFAULT 0,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   UNIQUE (source_chat_id, source_message_id),
@@ -20,6 +28,8 @@ CREATE TABLE IF NOT EXISTS posts (
 
 CREATE INDEX IF NOT EXISTS idx_posts_title_lower ON posts (LOWER(title));
 CREATE INDEX IF NOT EXISTS idx_posts_created_at ON posts (created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_posts_category_id ON posts (category_id);
+CREATE INDEX IF NOT EXISTS idx_posts_source_chat_id ON posts (source_chat_id);
 
 CREATE TABLE IF NOT EXISTS bot_users (
   telegram_id BIGINT PRIMARY KEY,
@@ -63,3 +73,11 @@ CREATE TABLE IF NOT EXISTS scheduled_deletes (
 );
 
 CREATE INDEX IF NOT EXISTS idx_scheduled_deletes_due ON scheduled_deletes (delete_at);
+
+CREATE TABLE IF NOT EXISTS force_sub_channels (
+  id SERIAL PRIMARY KEY,
+  chat_id BIGINT NOT NULL UNIQUE,
+  title TEXT NOT NULL DEFAULT 'Channel',
+  invite_link TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);

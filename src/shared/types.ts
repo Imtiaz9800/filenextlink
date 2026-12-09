@@ -1,13 +1,38 @@
+export interface CatalogCategory {
+  id: number;
+  name: string;
+  postCount: number;
+}
+
+export interface DbCategoryRecord {
+  id: number;
+  name: string;
+  source_chat_id: string | null;
+  post_count: number;
+  created_at: string;
+}
+
+export interface DbForceSubChannel {
+  id: number;
+  chat_id: string;
+  title: string;
+  invite_link: string | null;
+  created_at: string;
+}
+
 export interface CatalogPost {
   id: number;
   title: string;
   thumbnailUrl: string | null;
   hasVideoLink: boolean;
+  categoryId: number | null;
+  categoryName: string | null;
   createdAt: string;
 }
 
 export interface PaginatedPostsResponse {
   items: CatalogPost[];
+  categories: CatalogCategory[];
   page: number;
   limit: number;
   total: number;
@@ -35,6 +60,8 @@ export interface DbPostRecord {
   source_message_id: number | null;
   db_chat_id: string;
   db_message_id: number;
+  category_id?: number | null;
+  category_name?: string | null;
   deliver_count: number;
   created_at: string;
 }
@@ -47,6 +74,7 @@ export interface BotStats {
   deliveriesToday: number;
   dbChannelId: string | null;
   sourceChannelId: string | null;
+  logChannelId: string | null;
   autoIndex: boolean;
   topPosts: Array<{ id: number; title: string; deliverCount: number }>;
 }

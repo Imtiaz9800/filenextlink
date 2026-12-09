@@ -26,9 +26,9 @@ export function Toast({ toast, onDismiss }: ToastProps) {
           transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
           role="status"
           aria-live="polite"
-          className="fixed inset-x-0 top-16 z-50 mx-auto flex max-w-md justify-center px-4 pointer-events-none"
+          className="fixed inset-x-0 top-16 z-50 flex justify-center px-4 pointer-events-none lg:pl-64"
         >
-          <div className="pointer-events-auto flex w-full items-center gap-3 rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 shadow-lg shadow-slate-900/10 dark:border-zinc-800 dark:bg-zinc-900">
+          <div className="pointer-events-auto flex w-full max-w-md items-center gap-3 rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 shadow-lg shadow-slate-900/10 dark:border-zinc-800 dark:bg-zinc-900">
             {toast.kind === 'error' ? (
               <AlertCircle className="h-4 w-4 shrink-0 text-rose-500" />
             ) : (

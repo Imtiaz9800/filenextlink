@@ -12,16 +12,21 @@ import {
   getSetting,
   hasNeonDatabase,
   isUserBanned,
+  listCategories,
   listPosts,
   reparseAllPostTitles,
   setSetting,
+  toCatalogCategory,
   toCatalogPost,
   upsertBotUser,
 } from './src/server/db.ts';
 import { extractCleanTitle } from './src/server/postParser.ts';
 import {
   deliverPostsToTelegramUser,
+  getMissingForceSubChannels,
   processTelegramUpdate,
+  sendForceSubPrompt,
+  sendNewUserLog,
   setBotRuntimeUsername,
   startAutoDeleteSweeper,
 } from './src/server/bot.ts';
@@ -52,8 +57,59 @@ const __dirname = path.dirname(__filename);
 const PORT = Number.parseInt(process.env.PORT || '3000', 10);
 const isProduction = process.env.NODE_ENV === 'production';
 
-// Short-lived cache of Telegram file_id -> file_path
+// Caches for fast thumbnail serving (Telegram file_id values are immutable)
 const thumbPathCache = new Map<string, { filePath: string; expiresAt: number }>();
+const thumbBufferCache = new Map<
+  string,
+  { buffer: Buffer; contentType: string; expiresAt: number }
+>();
+const inFlightThumbFetches = new Map<
+  string,
+  Promise<{ buffer: Buffer; contentType: string } | null>
+>();
+let thumbBufferCacheBytes = 0;
+const MAX_THUMB_BUFFER_CACHE_BYTES = 48 * 1024 * 1024; // 48 MB LRU budget
+
+function getCachedThumbBuffer(fileId: string) {
+  const hit = thumbBufferCache.get(fileId);
+  if (!hit) return null;
+  if (hit.expiresAt < Date.now()) {
+    thumbBufferCache.delete(fileId);
+    thumbBufferCacheBytes = Math.max(0, thumbBufferCacheBytes - hit.buffer.byteLength);
+    return null;
+  }
+  // Refresh LRU recency
+  thumbBufferCache.delete(fileId);
+  thumbBufferCache.set(fileId, hit);
+  return hit;
+}
+
+function setCachedThumbBuffer(fileId: string, buffer: Buffer, contentType: string) {
+  if (buffer.byteLength > 2 * 1024 * 1024) return;
+  const existing = thumbBufferCache.get(fileId);
+  if (existing) {
+    thumbBufferCacheBytes = Math.max(0, thumbBufferCacheBytes - existing.buffer.byteLength);
+    thumbBufferCache.delete(fileId);
+  }
+  while (
+    thumbBufferCacheBytes + buffer.byteLength > MAX_THUMB_BUFFER_CACHE_BYTES &&
+    thumbBufferCache.size > 0
+  ) {
+    const oldestKey = thumbBufferCache.keys().next().value;
+    if (!oldestKey) break;
+    const oldest = thumbBufferCache.get(oldestKey);
+    thumbBufferCache.delete(oldestKey);
+    if (oldest) {
+      thumbBufferCacheBytes = Math.max(0, thumbBufferCacheBytes - oldest.buffer.byteLength);
+    }
+  }
+  thumbBufferCache.set(fileId, {
+    buffer,
+    contentType,
+    expiresAt: Date.now() + 60 * 60_000,
+  });
+  thumbBufferCacheBytes += buffer.byteLength;
+}
 
 function parseOptionalBotUsername(raw: string): string | null {
   const clean = raw.trim().replace(/^@/, '');
@@ -226,16 +282,22 @@ async function createApp() {
     next();
   });
 
-  // 1. Public Catalog API (paginated + search)
+  // 1. Public Catalog API (paginated + search + category filter)
   app.get('/api/posts', async (req: Request, res: Response) => {
     try {
       const q = typeof req.query.q === 'string' ? req.query.q.slice(0, 120) : '';
       const page = Number.parseInt(String(req.query.page || '1'), 10) || 1;
       const limit = Number.parseInt(String(req.query.limit || '24'), 10) || 24;
+      const rawCat = Number.parseInt(String(req.query.category || ''), 10);
+      const categoryId = Number.isInteger(rawCat) && rawCat > 0 ? rawCat : null;
 
-      const result = await listPosts({ query: q, page, limit });
+      const [result, rawCategories] = await Promise.all([
+        listPosts({ query: q, categoryId, page, limit }),
+        listCategories(),
+      ]);
       const payload: PaginatedPostsResponse = {
         items: result.items.map(toCatalogPost),
+        categories: rawCategories.map(toCatalogCategory),
         page: result.page,
         limit: result.limit,
         total: result.total,
@@ -249,11 +311,31 @@ async function createApp() {
     }
   });
 
-  // 2. Secure Telegram Thumbnail Proxy (hides BOT_TOKEN from client, strict fileId validation)
+  // 2. Secure Telegram Thumbnail Proxy (hides BOT_TOKEN, LRU + ETag + immutable caching)
   app.get('/api/thumb/:fileId', async (req: Request, res: Response) => {
     const fileId = String(req.params.fileId || '');
     if (!/^[A-Za-z0-9_-]{10,200}$/.test(fileId)) {
       res.status(400).send('Invalid file id');
+      return;
+    }
+
+    const etag = `"${fileId}"`;
+    const ifNoneMatch = req.headers['if-none-match'];
+    if (typeof ifNoneMatch === 'string' && ifNoneMatch.includes(etag)) {
+      res.setHeader('ETag', etag);
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      res.sendStatus(304);
+      return;
+    }
+
+    const memHit = getCachedThumbBuffer(fileId);
+    if (memHit) {
+      res.setHeader('Content-Type', memHit.contentType);
+      res.setHeader('ETag', etag);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      res.send(memHit.buffer);
       return;
     }
 
@@ -264,82 +346,115 @@ async function createApp() {
     }
 
     try {
-      const now = Date.now();
-      let cached = thumbPathCache.get(fileId);
-      if (!cached || cached.expiresAt < now) {
-        const filePath = await getFilePath(fileId);
-        if (!filePath || filePath.includes('..')) {
-          res.status(404).send('Thumbnail not found');
-          return;
-        }
-        cached = { filePath, expiresAt: now + 45 * 60_000 };
-        thumbPathCache.set(fileId, cached);
-        if (thumbPathCache.size > 1000) {
-          const oldest = thumbPathCache.keys().next().value;
-          if (oldest) thumbPathCache.delete(oldest);
-        }
+      let pending = inFlightThumbFetches.get(fileId);
+      if (!pending) {
+        pending = (async () => {
+          const now = Date.now();
+          let cached = thumbPathCache.get(fileId);
+          if (!cached || cached.expiresAt < now) {
+            const filePath = await getFilePath(fileId);
+            if (!filePath || filePath.includes('..')) {
+              return null;
+            }
+            cached = { filePath, expiresAt: now + 45 * 60_000 };
+            thumbPathCache.set(fileId, cached);
+            if (thumbPathCache.size > 2000) {
+              const oldest = thumbPathCache.keys().next().value;
+              if (oldest) thumbPathCache.delete(oldest);
+            }
+          }
+
+          let fileResp = await fetch(
+            `https://api.telegram.org/file/bot${token}/${cached.filePath}`,
+          );
+          if (!fileResp.ok && (fileResp.status === 404 || fileResp.status === 410)) {
+            thumbPathCache.delete(fileId);
+            const freshPath = await getFilePath(fileId);
+            if (!freshPath || freshPath.includes('..')) {
+              return null;
+            }
+            cached = { filePath: freshPath, expiresAt: Date.now() + 45 * 60_000 };
+            thumbPathCache.set(fileId, cached);
+            fileResp = await fetch(
+              `https://api.telegram.org/file/bot${token}/${cached.filePath}`,
+            );
+          }
+
+          if (!fileResp.ok) {
+            thumbPathCache.delete(fileId);
+            return null;
+          }
+
+          const buffer = Buffer.from(await fileResp.arrayBuffer());
+          const headerType = (fileResp.headers.get('content-type') || '').toLowerCase();
+
+          let detectedType: string | null = null;
+          if (
+            buffer.length >= 3 &&
+            buffer[0] === 0xff &&
+            buffer[1] === 0xd8 &&
+            buffer[2] === 0xff
+          ) {
+            detectedType = 'image/jpeg';
+          } else if (
+            buffer.length >= 4 &&
+            buffer[0] === 0x89 &&
+            buffer[1] === 0x50 &&
+            buffer[2] === 0x4e &&
+            buffer[3] === 0x47
+          ) {
+            detectedType = 'image/png';
+          } else if (
+            buffer.length >= 12 &&
+            buffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
+            buffer.subarray(8, 12).toString('ascii') === 'WEBP'
+          ) {
+            detectedType = 'image/webp';
+          } else if (
+            buffer.length >= 6 &&
+            (buffer.subarray(0, 6).toString('ascii') === 'GIF87a' ||
+              buffer.subarray(0, 6).toString('ascii') === 'GIF89a')
+          ) {
+            detectedType = 'image/gif';
+          } else if (headerType.startsWith('image/')) {
+            detectedType = headerType.split(';')[0].trim();
+          } else {
+            const lowerPath = cached.filePath.toLowerCase();
+            if (lowerPath.endsWith('.jpg') || lowerPath.endsWith('.jpeg')) {
+              detectedType = 'image/jpeg';
+            } else if (lowerPath.endsWith('.png')) {
+              detectedType = 'image/png';
+            } else if (lowerPath.endsWith('.webp')) {
+              detectedType = 'image/webp';
+            } else if (lowerPath.endsWith('.gif')) {
+              detectedType = 'image/gif';
+            }
+          }
+
+          if (!detectedType) {
+            return null;
+          }
+
+          setCachedThumbBuffer(fileId, buffer, detectedType);
+          return { buffer, contentType: detectedType };
+        })().finally(() => {
+          inFlightThumbFetches.delete(fileId);
+        });
+        inFlightThumbFetches.set(fileId, pending);
       }
 
-      const fileResp = await fetch(
-        `https://api.telegram.org/file/bot${token}/${cached.filePath}`,
-      );
-      if (!fileResp.ok) {
-        thumbPathCache.delete(fileId);
+      const result = await pending;
+      if (!result) {
         res.status(404).send('Thumbnail unavailable');
         return;
       }
 
-      const buffer = Buffer.from(await fileResp.arrayBuffer());
-      const headerType = (fileResp.headers.get('content-type') || '').toLowerCase();
-
-      let detectedType: string | null = null;
-      if (buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
-        detectedType = 'image/jpeg';
-      } else if (
-        buffer.length >= 4 &&
-        buffer[0] === 0x89 &&
-        buffer[1] === 0x50 &&
-        buffer[2] === 0x4e &&
-        buffer[3] === 0x47
-      ) {
-        detectedType = 'image/png';
-      } else if (
-        buffer.length >= 12 &&
-        buffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
-        buffer.subarray(8, 12).toString('ascii') === 'WEBP'
-      ) {
-        detectedType = 'image/webp';
-      } else if (
-        buffer.length >= 6 &&
-        (buffer.subarray(0, 6).toString('ascii') === 'GIF87a' ||
-          buffer.subarray(0, 6).toString('ascii') === 'GIF89a')
-      ) {
-        detectedType = 'image/gif';
-      } else if (headerType.startsWith('image/')) {
-        detectedType = headerType.split(';')[0].trim();
-      } else {
-        const lowerPath = cached.filePath.toLowerCase();
-        if (lowerPath.endsWith('.jpg') || lowerPath.endsWith('.jpeg')) {
-          detectedType = 'image/jpeg';
-        } else if (lowerPath.endsWith('.png')) {
-          detectedType = 'image/png';
-        } else if (lowerPath.endsWith('.webp')) {
-          detectedType = 'image/webp';
-        } else if (lowerPath.endsWith('.gif')) {
-          detectedType = 'image/gif';
-        }
-      }
-
-      if (!detectedType) {
-        res.status(415).send('Unsupported media');
-        return;
-      }
-
-      res.setHeader('Content-Type', detectedType);
+      res.setHeader('Content-Type', result.contentType);
+      res.setHeader('ETag', etag);
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
-      res.setHeader('Cache-Control', 'public, max-age=86400');
-      res.send(buffer);
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      res.send(result.buffer);
     } catch (error) {
       console.error('Thumbnail proxy error:', error);
       res.status(502).send('Thumbnail fetch failed');
@@ -383,9 +498,35 @@ async function createApp() {
       const botUsername = await ensureBotUsername();
 
       if (verified) {
-        await upsertBotUser(verified.user);
+        const { isNew } = await upsertBotUser(verified.user);
+        if (isNew) {
+          void sendNewUserLog(verified.user, 'Mini App');
+        }
         if (await isUserBanned(verified.user.id)) {
           res.status(403).json({ error: 'Your account is restricted.' });
+          return;
+        }
+
+        const missingFsub = await getMissingForceSubChannels(verified.user.id);
+        if (missingFsub.length > 0) {
+          if (botUsername) {
+            const deepLink = `https://t.me/${encodeURIComponent(botUsername)}?start=post_${post.id}`;
+            const payload: DeliverResponse = {
+              ok: true,
+              deliveredCount: 1,
+              deepLink,
+              mode: 'deeplink',
+              message: 'Join the required channel(s) in Telegram first to unlock this file',
+            };
+            res.json(payload);
+            return;
+          }
+          await sendForceSubPrompt(verified.user.id, missingFsub, `post:${post.id}`).catch(
+            () => {},
+          );
+          res.status(403).json({
+            error: 'Please join the required channel(s) in Telegram first.',
+          });
           return;
         }
 
@@ -393,6 +534,7 @@ async function createApp() {
           verified.user.id,
           [post.id],
           'miniapp',
+          verified.user,
         );
         if (result.delivered > 0) {
           const payload: DeliverResponse = {
@@ -499,9 +641,36 @@ async function createApp() {
       const botUsername = await ensureBotUsername();
 
       if (verified) {
-        await upsertBotUser(verified.user);
+        const { isNew } = await upsertBotUser(verified.user);
+        if (isNew) {
+          void sendNewUserLog(verified.user, 'Mini App');
+        }
         if (await isUserBanned(verified.user.id)) {
           res.status(403).json({ error: 'Your account is restricted.' });
+          return;
+        }
+
+        const missingFsub = await getMissingForceSubChannels(verified.user.id);
+        if (missingFsub.length > 0) {
+          const batchToken = await createBulkBatch(posts.map((p) => p.id));
+          if (botUsername) {
+            const deepLink = `https://t.me/${encodeURIComponent(botUsername)}?start=batch_${batchToken}`;
+            const payload: DeliverResponse = {
+              ok: true,
+              deliveredCount: posts.length,
+              deepLink,
+              mode: 'deeplink',
+              message: 'Join the required channel(s) in Telegram first to unlock these files',
+            };
+            res.json(payload);
+            return;
+          }
+          await sendForceSubPrompt(verified.user.id, missingFsub, `batch:${batchToken}`).catch(
+            () => {},
+          );
+          res.status(403).json({
+            error: 'Please join the required channel(s) in Telegram first.',
+          });
           return;
         }
 
@@ -509,6 +678,7 @@ async function createApp() {
           verified.user.id,
           posts.map((p) => p.id),
           'miniapp',
+          verified.user,
         );
         if (result.delivered > 0) {
           const payload: DeliverResponse = {

@@ -23,9 +23,9 @@ export function BulkActionBar({
           animate={{ y: 0, opacity: 1 }}
           exit={{ y: 28, opacity: 0 }}
           transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
-          className="fixed inset-x-0 bottom-3 z-40 mx-auto max-w-xl px-4"
+          className="pointer-events-none fixed inset-x-0 bottom-3 z-40 px-4 lg:pl-64"
         >
-          <div className="flex h-[58px] items-center justify-between gap-3 rounded-2xl border border-slate-200/90 bg-white/95 px-3.5 shadow-lg shadow-slate-900/10 backdrop-blur-md dark:border-zinc-800 dark:bg-zinc-900/95 dark:shadow-black/40">
+          <div className="pointer-events-auto mx-auto flex h-[58px] max-w-xl items-center justify-between gap-3 rounded-2xl border border-slate-200/90 bg-white/95 px-3.5 shadow-lg shadow-slate-900/10 backdrop-blur-md dark:border-zinc-800 dark:bg-zinc-900/95 dark:shadow-black/40">
             <div className="flex items-center gap-2 min-w-0">
               <button
                 type="button"

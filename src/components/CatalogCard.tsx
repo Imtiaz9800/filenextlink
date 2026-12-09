@@ -1,5 +1,5 @@
 import { Check, Film, Loader2, Send } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { resolveMediaUrl } from '../lib/api.ts';
 import type { CatalogPost } from '../shared/types.ts';
 
@@ -10,6 +10,8 @@ interface CatalogCardProps {
   atLimit: boolean;
   sending: boolean;
   delivered: boolean;
+  showCategory?: boolean;
+  priority?: 'high' | 'eager' | 'lazy';
   directTelegramUrl: string | null;
   onToggleSelect: (postId: number) => void;
   onGetPost: (postId: number) => void;
@@ -22,14 +24,27 @@ export function CatalogCard({
   atLimit,
   sending,
   delivered,
+  showCategory = false,
+  priority = 'lazy',
   directTelegramUrl,
   onToggleSelect,
   onGetPost,
 }: CatalogCardProps) {
   const [imgError, setImgError] = useState(false);
+  const [imgLoaded, setImgLoaded] = useState(false);
+  const imgRef = useRef<HTMLImageElement | null>(null);
   const resolvedThumbUrl = resolveMediaUrl(post.thumbnailUrl);
   const isSelected = selectedIndex >= 0;
   const dimmedByLimit = selectionMode && atLimit && !isSelected;
+
+  useEffect(() => {
+    setImgError(false);
+    if (imgRef.current?.complete && imgRef.current.naturalWidth > 0) {
+      setImgLoaded(true);
+    } else {
+      setImgLoaded(false);
+    }
+  }, [resolvedThumbUrl]);
 
   const handleCardClick = () => {
     if (selectionMode) {
@@ -50,16 +65,33 @@ export function CatalogCard({
       ].join(' ')}
     >
       {/* 16:9 Thumbnail */}
-      <div className="relative aspect-video w-full overflow-hidden bg-slate-900 dark:bg-zinc-950">
+      <div className="relative aspect-video w-full overflow-hidden bg-slate-200 dark:bg-zinc-800">
         {resolvedThumbUrl && !imgError ? (
-          <img
-            src={resolvedThumbUrl}
-            alt={post.title}
-            loading="lazy"
-            referrerPolicy="no-referrer"
-            onError={() => setImgError(true)}
-            className="h-full w-full object-cover transition-transform duration-300 ease-out group-hover:scale-[1.03]"
-          />
+          <>
+            {!imgLoaded && (
+              <div
+                aria-hidden="true"
+                className="absolute inset-0 animate-pulse bg-slate-200 dark:bg-zinc-800"
+              />
+            )}
+            <img
+              ref={imgRef}
+              src={resolvedThumbUrl}
+              alt={post.title}
+              loading={priority === 'lazy' ? 'lazy' : 'eager'}
+              decoding="async"
+              fetchPriority={
+                priority === 'high' ? 'high' : priority === 'lazy' ? 'low' : 'auto'
+              }
+              referrerPolicy="no-referrer"
+              onLoad={() => setImgLoaded(true)}
+              onError={() => setImgError(true)}
+              className={[
+                'h-full w-full object-cover transition-all duration-200 ease-out group-hover:scale-[1.03]',
+                imgLoaded ? 'opacity-100' : 'opacity-0',
+              ].join(' ')}
+            />
+          </>
         ) : (
           <div className="flex h-full w-full flex-col items-center justify-center bg-gradient-to-br from-slate-800 via-slate-900 to-zinc-950 px-4 text-center">
             <Film className="h-7 w-7 text-slate-500" strokeWidth={1.6} />
@@ -113,9 +145,17 @@ export function CatalogCard({
         </h2>
 
         <div className="flex items-center justify-between gap-3 pt-0.5">
-          <span className="font-mono-num text-xs text-slate-400 dark:text-zinc-500">
-            #{post.id}
-          </span>
+          <div className="flex min-w-0 items-center gap-1.5 text-xs text-slate-400 dark:text-zinc-500">
+            <span className="font-mono-num shrink-0">#{post.id}</span>
+            {showCategory && post.categoryName && (
+              <>
+                <span aria-hidden="true" className="shrink-0">
+                  ·
+                </span>
+                <span className="truncate">{post.categoryName}</span>
+              </>
+            )}
+          </div>
 
           {!selectionMode && directTelegramUrl ? (
             <a

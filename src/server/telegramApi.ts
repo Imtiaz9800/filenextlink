@@ -280,6 +280,45 @@ export async function getMe(): Promise<TelegramUser> {
   return tgCall<TelegramUser>('getMe');
 }
 
+export interface TelegramChatInfo extends TelegramChat {
+  invite_link?: string;
+}
+
+export interface TelegramChatMember {
+  status: 'creator' | 'administrator' | 'member' | 'restricted' | 'left' | 'kicked';
+  is_member?: boolean;
+  user?: TelegramUser;
+}
+
+export async function getChat(chatId: number | string): Promise<TelegramChatInfo> {
+  return tgCall<TelegramChatInfo>('getChat', { chat_id: chatId });
+}
+
+export async function getChatMember(
+  chatId: number | string,
+  userId: number,
+): Promise<TelegramChatMember> {
+  return tgCall<TelegramChatMember>(
+    'getChatMember',
+    { chat_id: chatId, user_id: userId },
+    { retryOnFlood: false },
+  );
+}
+
+export async function createChatInviteLink(
+  chatId: number | string,
+  name?: string,
+): Promise<{ invite_link: string }> {
+  return tgCall<{ invite_link: string }>('createChatInviteLink', {
+    chat_id: chatId,
+    ...(name ? { name: name.slice(0, 32) } : {}),
+  });
+}
+
+export async function exportChatInviteLink(chatId: number | string): Promise<string> {
+  return tgCall<string>('exportChatInviteLink', { chat_id: chatId });
+}
+
 export async function setWebhook(url: string, secretToken: string): Promise<boolean> {
   return tgCall<boolean>('setWebhook', {
     url,

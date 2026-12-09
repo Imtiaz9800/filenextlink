@@ -1,3 +1,5 @@
+import { applyThemeToDocument, getSavedThemePreference, type ThemeMode } from './theme.ts';
+
 interface TelegramWebAppHaptic {
   impactOccurred?: (style: 'light' | 'medium' | 'heavy' | 'rigid' | 'soft') => void;
   notificationOccurred?: (type: 'error' | 'success' | 'warning') => void;
@@ -76,7 +78,7 @@ export function isInsideTelegramMiniApp(): boolean {
   return Boolean(platform && platform !== 'unknown');
 }
 
-export function initTelegramMiniApp(): () => void {
+export function initTelegramMiniApp(onThemeSync?: (theme: ThemeMode) => void): () => void {
   const tg = getTelegramWebApp();
   if (!tg) return () => {};
 
@@ -91,10 +93,12 @@ export function initTelegramMiniApp(): () => void {
   }
 
   const syncTheme = () => {
-    if (tg.colorScheme === 'dark') {
-      document.documentElement.classList.add('dark');
-    } else if (tg.colorScheme === 'light') {
-      document.documentElement.classList.remove('dark');
+    if (getSavedThemePreference()) {
+      return;
+    }
+    if (tg.colorScheme === 'dark' || tg.colorScheme === 'light') {
+      applyThemeToDocument(tg.colorScheme);
+      onThemeSync?.(tg.colorScheme);
     }
   };
 

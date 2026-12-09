@@ -10,8 +10,16 @@ interface WorkerEnv extends CfEnv {
   };
 }
 
+interface WorkerExecutionContext {
+  waitUntil(promise: Promise<unknown>): void;
+}
+
 export default {
-  async fetch(request: Request, env: WorkerEnv): Promise<Response> {
+  async fetch(
+    request: Request,
+    env: WorkerEnv,
+    ctx?: WorkerExecutionContext,
+  ): Promise<Response> {
     const url = new URL(request.url);
     const pathname = url.pathname;
 
@@ -24,6 +32,7 @@ export default {
         request,
         env,
         params,
+        waitUntil: ctx ? (p) => ctx.waitUntil(p) : undefined,
       });
 
       if (pathname === '/api/posts' && request.method === 'GET') {
@@ -38,7 +47,10 @@ export default {
         return handleDeliverBulk(makeContext());
       }
 
-      if (pathname.startsWith('/api/thumb/') && request.method === 'GET') {
+      if (
+        pathname.startsWith('/api/thumb/') &&
+        (request.method === 'GET' || request.method === 'HEAD')
+      ) {
         const rawFileId = pathname.slice('/api/thumb/'.length);
         let decodedFileId = rawFileId;
         try {

@@ -1,9 +1,11 @@
-import { Check, CheckSquare, Copy, ExternalLink, Search, Send, X } from 'lucide-react';
+import { Check, CheckSquare, Copy, ExternalLink, Menu, Search, Send, X } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { BulkActionBar } from './components/BulkActionBar.tsx';
 import { CatalogCard } from './components/CatalogCard.tsx';
+import { CategoryBar } from './components/CategoryBar.tsx';
 import { Pagination } from './components/Pagination.tsx';
+import { Sidebar } from './components/Sidebar.tsx';
 import { Toast, type ToastItem } from './components/Toast.tsx';
 import { apiUrl } from './lib/api.ts';
 import {
@@ -15,6 +17,13 @@ import {
   isInsideTelegramMiniApp,
 } from './lib/telegram.ts';
 import {
+  applyThemeToDocument,
+  resolveInitialTheme,
+  saveAndApplyTheme,
+  type ThemeMode,
+} from './lib/theme.ts';
+import {
+  type CatalogCategory,
   type CatalogPost,
   type DeliverResponse,
   MAX_BULK_SELECTION,
@@ -31,13 +40,25 @@ interface PendingTelegramLink {
 
 export default function App() {
   const [posts, setPosts] = useState<CatalogPost[]>([]);
+  const [categories, setCategories] = useState<CatalogCategory[]>([]);
+  const [selectedCategoryId, setSelectedCategoryId] = useState<number | null>(() => {
+    if (typeof window === 'undefined') return null;
+    const raw = new URLSearchParams(window.location.search).get('category');
+    if (!raw) return null;
+    const parsed = Number.parseInt(raw, 10);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+  });
   const [botUsername, setBotUsername] = useState<string | null>(null);
   const [inTelegram, setInTelegram] = useState(false);
 
   const [page, setPage] = useState(1);
   const [total, setTotal] = useState(0);
+  const [totalCatalogPosts, setTotalCatalogPosts] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [theme, setTheme] = useState<ThemeMode>(() => resolveInitialTheme());
 
   const [searchInput, setSearchInput] = useState('');
   const [debouncedQuery, setDebouncedQuery] = useState('');
@@ -55,6 +76,7 @@ export default function App() {
   const [toast, setToast] = useState<ToastItem | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const toastSeqRef = useRef(0);
+  const fetchSeqRef = useRef(0);
 
   const showToast = useCallback(
     (
@@ -80,11 +102,24 @@ export default function App() {
     [],
   );
 
+  // Sync document theme class on initial mount
+  useEffect(() => {
+    applyThemeToDocument(theme);
+  }, [theme]);
+
   // Sync with Telegram Mini App runtime when opened inside Telegram
   useEffect(() => {
-    const cleanup = initTelegramMiniApp();
+    const cleanup = initTelegramMiniApp((syncedTheme) => {
+      setTheme(syncedTheme);
+    });
     setInTelegram(isInsideTelegramMiniApp());
     return cleanup;
+  }, []);
+
+  const handleChangeTheme = useCallback((nextTheme: ThemeMode) => {
+    hapticSelect();
+    setTheme(nextTheme);
+    saveAndApplyTheme(nextTheme);
   }, []);
 
   // Debounce catalog search input
@@ -95,42 +130,81 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [searchInput]);
 
-  const fetchPosts = useCallback(async (query: string, targetPage: number) => {
-    setLoading(true);
-    setError(null);
+  const fetchPosts = useCallback(
+    async (query: string, categoryId: number | null, targetPage: number) => {
+      const reqId = ++fetchSeqRef.current;
+      setLoading(true);
+      setError(null);
 
-    try {
-      const params = new URLSearchParams({
-        page: String(targetPage),
-        limit: String(PAGE_SIZE),
-      });
-      if (query) {
-        params.set('q', query);
-      }
+      try {
+        const params = new URLSearchParams({
+          page: String(targetPage),
+          limit: String(PAGE_SIZE),
+        });
+        if (query) {
+          params.set('q', query);
+        }
+        if (categoryId !== null) {
+          params.set('category', String(categoryId));
+        }
 
-      const resp = await fetch(apiUrl(`/api/posts?${params.toString()}`));
-      if (!resp.ok) {
-        throw new Error('Could not load catalog');
-      }
+        const resp = await fetch(apiUrl(`/api/posts?${params.toString()}`));
+        if (!resp.ok) {
+          throw new Error('Could not load catalog');
+        }
 
-      const data = (await resp.json()) as PaginatedPostsResponse;
-      setPosts(data.items);
-      setPage(data.page);
-      setTotal(data.total);
-      if (data.botUsername) {
-        setBotUsername(data.botUsername);
+        const data = (await resp.json()) as PaginatedPostsResponse;
+        if (reqId !== fetchSeqRef.current) {
+          return;
+        }
+        setPosts(data.items);
+        setCategories(Array.isArray(data.categories) ? data.categories : []);
+        setPage(data.page);
+        setTotal(data.total);
+        if (categoryId === null && !query) {
+          setTotalCatalogPosts(data.total);
+        }
+        if (data.botUsername) {
+          setBotUsername(data.botUsername);
+        }
+      } catch {
+        if (reqId !== fetchSeqRef.current) {
+          return;
+        }
+        setError('Unable to load catalog right now.');
+      } finally {
+        if (reqId === fetchSeqRef.current) {
+          setLoading(false);
+        }
       }
-    } catch {
-      setError('Unable to load catalog right now.');
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+    },
+    [],
+  );
 
   useEffect(() => {
     setPage(1);
-    void fetchPosts(debouncedQuery, 1);
-  }, [debouncedQuery, fetchPosts]);
+    void fetchPosts(debouncedQuery, selectedCategoryId, 1);
+  }, [debouncedQuery, selectedCategoryId, fetchPosts]);
+
+  const handleSelectCategory = useCallback((categoryId: number | null) => {
+    hapticSelect();
+    setSelectedCategoryId(categoryId);
+    if (typeof window !== 'undefined') {
+      const url = new URL(window.location.href);
+      if (categoryId === null) {
+        url.searchParams.delete('category');
+      } else {
+        url.searchParams.set('category', String(categoryId));
+      }
+      window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`);
+    }
+  }, []);
+
+  const handleResetHome = useCallback(() => {
+    setSearchInput('');
+    handleSelectCategory(null);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, [handleSelectCategory]);
 
   const handlePageChange = useCallback(
     (nextPage: number) => {
@@ -138,10 +212,10 @@ export default function App() {
       const clamped = Math.min(maxPages, Math.max(1, nextPage));
       if (clamped === page) return;
       hapticSelect();
-      void fetchPosts(debouncedQuery, clamped);
+      void fetchPosts(debouncedQuery, selectedCategoryId, clamped);
       window.scrollTo({ top: 0, behavior: 'smooth' });
     },
-    [debouncedQuery, fetchPosts, page, total],
+    [debouncedQuery, selectedCategoryId, fetchPosts, page, total],
   );
 
   const handleToggleSelectMode = () => {
@@ -307,90 +381,136 @@ export default function App() {
 
   const atLimit = selectedIds.length >= MAX_BULK_SELECTION;
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+  const activeCategoryName =
+    selectedCategoryId !== null
+      ? (categories.find((c) => c.id === selectedCategoryId)?.name ?? 'Category')
+      : 'All Videos';
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 dark:bg-zinc-950 dark:text-zinc-100">
-      {/* Compact 3-Zone Sticky Header (56px) */}
-      <header className="sticky top-0 z-30 h-14 border-b border-slate-200/80 bg-white/90 backdrop-blur-md dark:border-zinc-800/80 dark:bg-zinc-950/90">
-        <div className="mx-auto flex h-full max-w-7xl items-center justify-between gap-3 px-4 sm:gap-6 sm:px-6 lg:px-8">
-          {/* Zone 1: Brand Wordmark */}
-          <a
-            href="/"
-            onClick={(e) => {
-              e.preventDefault();
-              setSearchInput('');
-              window.scrollTo({ top: 0, behavior: 'smooth' });
-            }}
-            className="font-display text-lg font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0"
-          >
-            Filenext
-          </a>
+    <div className="min-h-screen bg-slate-50 text-slate-900 dark:bg-zinc-950 dark:text-zinc-100 lg:flex">
+      <Sidebar
+        open={sidebarOpen}
+        onClose={() => setSidebarOpen(false)}
+        categories={categories}
+        selectedCategoryId={selectedCategoryId}
+        totalCatalogPosts={totalCatalogPosts}
+        onSelectCategory={handleSelectCategory}
+        onResetHome={handleResetHome}
+        selectionMode={selectionMode}
+        selectedCount={selectedIds.length}
+        onToggleSelectMode={handleToggleSelectMode}
+        botUsername={botUsername}
+        inTelegram={inTelegram}
+        theme={theme}
+        onChangeTheme={handleChangeTheme}
+      />
 
-          {/* Zone 2: Clean Search Bar */}
-          <div className="relative flex-1 max-w-md">
-            <Search
-              className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400 dark:text-zinc-500"
-              strokeWidth={2}
-            />
-            <input
-              type="search"
-              value={searchInput}
-              onChange={(e) => setSearchInput(e.target.value)}
-              placeholder="Search..."
-              aria-label="Search catalog"
-              className="h-10 w-full rounded-xl border border-slate-200 bg-slate-100/75 pl-9 pr-9 text-sm text-slate-900 placeholder:text-slate-400 transition-colors focus:border-sky-500 focus:bg-white focus:outline-none dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-100 dark:placeholder:text-zinc-500 dark:focus:border-sky-500"
-            />
-            {searchInput && (
+      <div className="flex min-w-0 flex-1 flex-col">
+        {/* Compact 3-Zone Sticky Header (56px) */}
+        <header className="sticky top-0 z-30 h-14 border-b border-slate-200/80 bg-white/90 backdrop-blur-md dark:border-zinc-800/80 dark:bg-zinc-950/90">
+          <div className="mx-auto flex h-full max-w-7xl items-center justify-between gap-3 px-4 sm:gap-6 sm:px-6 lg:px-8">
+            {/* Zone 1: Mobile Sidebar Trigger + Brand / Desktop Section Title */}
+            <div className="flex min-w-0 items-center gap-2 shrink-0">
               <button
                 type="button"
-                onClick={() => setSearchInput('')}
-                aria-label="Clear search"
-                className="absolute right-1.5 top-1/2 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-200/70 hover:text-slate-700 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
+                onClick={() => {
+                  hapticSelect();
+                  setSidebarOpen(true);
+                }}
+                aria-label="Open menu"
+                aria-expanded={sidebarOpen}
+                className="-ml-1.5 flex h-11 w-11 items-center justify-center rounded-xl text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900 dark:text-zinc-300 dark:hover:bg-zinc-800 dark:hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500 lg:hidden"
               >
-                <X className="h-3.5 w-3.5" />
+                <Menu className="h-5 w-5" strokeWidth={2} />
               </button>
-            )}
-          </div>
 
-          {/* Zone 3: Bulk Select Mode Toggle */}
-          <button
-            type="button"
-            onClick={handleToggleSelectMode}
-            className={[
-              'inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-xl px-3.5 text-sm font-semibold whitespace-nowrap shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500',
-              selectionMode
-                ? 'bg-slate-900 text-white hover:bg-slate-800 dark:bg-zinc-100 dark:text-zinc-950 dark:hover:bg-white'
-                : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-100 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800',
-            ].join(' ')}
-          >
-            <CheckSquare className="h-4 w-4" strokeWidth={2} />
-            <span>{selectionMode ? 'Cancel' : 'Select'}</span>
-          </button>
-        </div>
-      </header>
-
-      <Toast toast={toast} onDismiss={() => setToast(null)} />
-
-      {/* Main Catalog Grid — zero unnecessary homepage clutter */}
-      <main className="mx-auto max-w-7xl px-4 py-5 pb-24 sm:px-6 sm:py-7 lg:px-8">
-        {loading ? (
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-            {Array.from({ length: 8 }).map((_, idx) => (
-              <div
-                key={idx}
-                className="overflow-hidden rounded-2xl border border-slate-200/80 bg-white dark:border-zinc-800 dark:bg-zinc-900"
+              <a
+                href="/"
+                onClick={(e) => {
+                  e.preventDefault();
+                  handleResetHome();
+                }}
+                className="font-display text-lg font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0 lg:hidden"
               >
-                <div className="aspect-video w-full animate-pulse bg-slate-200 dark:bg-zinc-800" />
-                <div className="space-y-3 p-3.5">
-                  <div className="h-4 w-4/5 animate-pulse rounded bg-slate-200 dark:bg-zinc-800" />
-                  <div className="flex items-center justify-between pt-1">
-                    <div className="h-3 w-10 animate-pulse rounded bg-slate-100 dark:bg-zinc-800" />
-                    <div className="h-10 w-20 animate-pulse rounded-xl bg-slate-200 dark:bg-zinc-800" />
+                Filenext
+              </a>
+
+              <h1 className="hidden font-display text-base font-semibold tracking-tight text-slate-900 dark:text-zinc-100 truncate max-w-[200px] lg:block">
+                {activeCategoryName}
+              </h1>
+            </div>
+
+            {/* Zone 2: Clean Search Bar */}
+            <div className="relative flex-1 max-w-md">
+              <Search
+                className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400 dark:text-zinc-500"
+                strokeWidth={2}
+              />
+              <input
+                type="search"
+                value={searchInput}
+                onChange={(e) => setSearchInput(e.target.value)}
+                placeholder="Search..."
+                aria-label="Search catalog"
+                className="h-10 w-full rounded-xl border border-slate-200 bg-slate-100/75 pl-9 pr-9 text-sm text-slate-900 placeholder:text-slate-400 transition-colors focus:border-sky-500 focus:bg-white focus:outline-none dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-100 dark:placeholder:text-zinc-500 dark:focus:border-sky-500"
+              />
+              {searchInput && (
+                <button
+                  type="button"
+                  onClick={() => setSearchInput('')}
+                  aria-label="Clear search"
+                  className="absolute right-1.5 top-1/2 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-200/70 hover:text-slate-700 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+
+            {/* Zone 3: Bulk Select Mode Toggle */}
+            <button
+              type="button"
+              onClick={handleToggleSelectMode}
+              className={[
+                'inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-xl px-3.5 text-sm font-semibold whitespace-nowrap shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500',
+                selectionMode
+                  ? 'bg-slate-900 text-white hover:bg-slate-800 dark:bg-zinc-100 dark:text-zinc-950 dark:hover:bg-white'
+                  : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-100 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800',
+              ].join(' ')}
+            >
+              <CheckSquare className="h-4 w-4" strokeWidth={2} />
+              <span>{selectionMode ? 'Cancel' : 'Select'}</span>
+            </button>
+          </div>
+        </header>
+
+        <Toast toast={toast} onDismiss={() => setToast(null)} />
+
+        {/* Main Catalog Grid */}
+        <main className="mx-auto w-full max-w-7xl flex-1 px-4 py-5 pb-24 sm:px-6 sm:py-7 lg:px-8">
+          <CategoryBar
+            categories={categories}
+            selectedCategoryId={selectedCategoryId}
+            onSelectCategory={handleSelectCategory}
+          />
+
+          {loading ? (
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
+              {Array.from({ length: 8 }).map((_, idx) => (
+                <div
+                  key={idx}
+                  className="overflow-hidden rounded-2xl border border-slate-200/80 bg-white dark:border-zinc-800 dark:bg-zinc-900"
+                >
+                  <div className="aspect-video w-full animate-pulse bg-slate-200 dark:bg-zinc-800" />
+                  <div className="space-y-3 p-3.5">
+                    <div className="h-4 w-4/5 animate-pulse rounded bg-slate-200 dark:bg-zinc-800" />
+                    <div className="flex items-center justify-between pt-1">
+                      <div className="h-3 w-10 animate-pulse rounded bg-slate-100 dark:bg-zinc-800" />
+                      <div className="h-10 w-20 animate-pulse rounded-xl bg-slate-200 dark:bg-zinc-800" />
+                    </div>
                   </div>
                 </div>
-              </div>
-            ))}
-          </div>
+              ))}
+            </div>
         ) : error ? (
           <div className="mx-auto flex max-w-sm flex-col items-center justify-center py-20 text-center">
             <p className="text-sm font-medium text-slate-700 dark:text-zinc-300">
@@ -398,7 +518,7 @@ export default function App() {
             </p>
             <button
               type="button"
-              onClick={() => void fetchPosts(debouncedQuery, page)}
+              onClick={() => void fetchPosts(debouncedQuery, selectedCategoryId, page)}
               className="mt-4 inline-flex min-h-[42px] items-center justify-center rounded-xl bg-sky-600 px-5 text-sm font-semibold text-white hover:bg-sky-700"
             >
               Retry
@@ -407,22 +527,39 @@ export default function App() {
         ) : posts.length === 0 ? (
           <div className="mx-auto flex max-w-sm flex-col items-center justify-center py-24 text-center">
             <p className="text-base font-medium text-slate-800 dark:text-zinc-200">
-              {debouncedQuery ? `No results for "${debouncedQuery}"` : 'No posts available'}
+              {debouncedQuery
+                ? `No results for "${debouncedQuery}"`
+                : selectedCategoryId !== null
+                  ? 'No posts in this category yet'
+                  : 'No posts available'}
             </p>
-            {debouncedQuery && (
-              <button
-                type="button"
-                onClick={() => setSearchInput('')}
-                className="mt-3 text-sm font-medium text-sky-600 hover:text-sky-700 dark:text-sky-400"
-              >
-                Clear search
-              </button>
+            {(debouncedQuery || selectedCategoryId !== null) && (
+              <div className="mt-3 flex items-center gap-4">
+                {debouncedQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setSearchInput('')}
+                    className="text-sm font-medium text-sky-600 hover:text-sky-700 dark:text-sky-400"
+                  >
+                    Clear search
+                  </button>
+                )}
+                {selectedCategoryId !== null && (
+                  <button
+                    type="button"
+                    onClick={() => handleSelectCategory(null)}
+                    className="text-sm font-medium text-sky-600 hover:text-sky-700 dark:text-sky-400"
+                  >
+                    Show all categories
+                  </button>
+                )}
+              </div>
             )}
           </div>
         ) : (
           <>
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-              {posts.map((post) => {
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
+              {posts.map((post, index) => {
                 const directTelegramUrl =
                   !inTelegram && botUsername
                     ? `https://t.me/${encodeURIComponent(botUsername)}?start=post_${post.id}`
@@ -437,6 +574,8 @@ export default function App() {
                     atLimit={atLimit}
                     sending={sendingPostIds.has(post.id)}
                     delivered={deliveredPostIds.has(post.id)}
+                    showCategory={selectedCategoryId === null && categories.length > 0}
+                    priority={index < 4 ? 'high' : index < 8 ? 'eager' : 'lazy'}
                     directTelegramUrl={directTelegramUrl}
                     onToggleSelect={handleTogglePostSelection}
                     onGetPost={handleGetSinglePost}
@@ -453,7 +592,8 @@ export default function App() {
             />
           </>
         )}
-      </main>
+        </main>
+      </div>
 
       <BulkActionBar
         selectedCount={selectedIds.length}
