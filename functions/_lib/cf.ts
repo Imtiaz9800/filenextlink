@@ -7,6 +7,7 @@ export interface CfEnv {
   BOT_USERNAME?: string;
   ADMIN_IDS?: string;
   LOG_CHANNEL_ID?: string;
+  FILENEXT_DEVELOPER_KEY?: string;
 }
 
 export interface CfPagesContext {
@@ -311,6 +312,7 @@ export async function sendFileDeliveryLogCf(
     user: CfTelegramUser;
     posts: Array<{ id: number; title: string }>;
     via?: 'miniapp' | 'bot' | 'deeplink';
+    convertedCount?: number;
   },
 ): Promise<void> {
   if (params.posts.length === 0) return;
@@ -340,7 +342,11 @@ export async function sendFileDeliveryLogCf(
       '',
       `User: ${formatUserDisplayCf(params.user)}`,
       `Via: <code>${viaLabel}</code>`,
-      `Count: <b>${params.posts.length} ${params.posts.length === 1 ? 'post' : 'posts'}</b>`,
+      `Count: <b>${params.posts.length} ${params.posts.length === 1 ? 'post' : 'posts'}</b>${
+        params.convertedCount && params.convertedCount > 0
+          ? ` · Converted: <b>${params.convertedCount}</b>`
+          : ''
+      }`,
       '',
       ...postLines,
       '',
@@ -405,56 +411,512 @@ async function getAutoDeleteMinutesCf(sql: NeonSql): Promise<number> {
   return Math.min(1440, parsed);
 }
 
+const ALLOWED_FILENEXT_HOSTS_CF = new Set([
+  'videonext.in',
+  'www.videonext.in',
+  'filenext.in',
+  'www.filenext.in',
+  'openfile.one',
+  'www.openfile.one',
+]);
+
+const URL_FINDER_REGEX_CF = /https?:\/\/[^\s<>"')]+/gi;
+
+function isValidFilenextApiKeyCf(raw?: string | null): boolean {
+  if (!raw) return false;
+  return /^fn_live_[A-Za-z0-9_-]{12,160}$/.test(raw.trim());
+}
+
+async function sha256HexCf(input: string): Promise<string> {
+  const data = new TextEncoder().encode(input.trim());
+  const digest = await crypto.subtle.digest('SHA-256', data);
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function parseFilenextShareUrlCf(rawUrl?: string | null): {
+  url: string;
+  token: string;
+} | null {
+  if (!rawUrl) return null;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    if (!ALLOWED_FILENEXT_HOSTS_CF.has(parsed.hostname.toLowerCase())) return null;
+    const match = parsed.pathname.match(/^\/s\/([A-Za-z0-9_-]{3,128})\/?$/);
+    if (!match) return null;
+    return { url: parsed.toString(), token: match[1] };
+  } catch {
+    return null;
+  }
+}
+
+function extractFilenextShareLinksCf(
+  text?: string | null,
+  primaryVideoLink?: string | null,
+): Array<{ url: string; token: string }> {
+  const seen = new Set<string>();
+  const results: Array<{ url: string; token: string }> = [];
+
+  const pushCandidate = (candidate?: string | null) => {
+    const parsed = parseFilenextShareUrlCf(candidate);
+    if (parsed && !seen.has(parsed.token)) {
+      seen.add(parsed.token);
+      results.push(parsed);
+    }
+  };
+
+  pushCandidate(primaryVideoLink);
+  if (text) {
+    const matches = text.match(URL_FINDER_REGEX_CF) || [];
+    for (const m of matches) {
+      pushCandidate(m);
+    }
+  }
+  return results;
+}
+
+function replaceFilenextUrlsInCaptionCf(
+  caption: string,
+  tokenToNewUrl: Map<string, string>,
+  fallbackTitle: string,
+  primaryNewUrl: string,
+): string {
+  const raw = (caption || '').trim();
+  if (!raw) {
+    return `${fallbackTitle}\n\n${primaryNewUrl}`;
+  }
+
+  let replacedAny = false;
+  const updated = raw.replace(URL_FINDER_REGEX_CF, (matched) => {
+    const parsed = parseFilenextShareUrlCf(matched);
+    if (parsed) {
+      const replacement = tokenToNewUrl.get(parsed.token);
+      if (replacement) {
+        replacedAny = true;
+        return replacement;
+      }
+    }
+    return matched;
+  });
+
+  return replacedAny ? updated : `${updated}\n\n${primaryNewUrl}`;
+}
+
+export async function getConfiguredDeveloperApiKeyCf(
+  sql: NeonSql,
+  env: CfEnv,
+): Promise<string | null> {
+  try {
+    const rows = (await sql`
+      SELECT value FROM bot_settings WHERE key = 'filenext_developer_key' LIMIT 1
+    `) as Array<{ value: string }>;
+    if (rows[0]?.value !== undefined) {
+      const val = rows[0].value.trim();
+      if (!val || val.toLowerCase() === 'none' || val.toLowerCase() === 'off') {
+        return null;
+      }
+      return isValidFilenextApiKeyCf(val) ? val : null;
+    }
+  } catch {
+    // Fallback to env var if table query fails
+  }
+  const envVal = (env.FILENEXT_DEVELOPER_KEY || '').trim();
+  if (!envVal || envVal.toLowerCase() === 'none' || envVal.toLowerCase() === 'off') {
+    return null;
+  }
+  return isValidFilenextApiKeyCf(envVal) ? envVal : null;
+}
+
+export async function getUserFilenextConfigCf(
+  sql: NeonSql,
+  telegramUserId: number,
+): Promise<{ apiKey: string | null; convertEnabled: boolean } | null> {
+  try {
+    const rows = (await sql`
+      SELECT filenext_api_key, COALESCE(filenext_convert_enabled, TRUE) AS filenext_convert_enabled
+      FROM bot_users
+      WHERE telegram_id = ${String(telegramUserId)}
+      LIMIT 1
+    `) as Array<{
+      filenext_api_key: string | null;
+      filenext_convert_enabled: boolean;
+    }>;
+    const row = rows[0];
+    if (!row) return null;
+    const apiKey = row.filenext_api_key?.trim() || null;
+    return {
+      apiKey: isValidFilenextApiKeyCf(apiKey) ? apiKey : null,
+      convertEnabled: row.filenext_convert_enabled !== false,
+    };
+  } catch {
+    // Columns may not exist yet before bot schema migration runs
+    return null;
+  }
+}
+
+export interface CfConvertedPostPayload {
+  caption: string;
+  primaryUrl: string;
+}
+
+export async function resolveCachedConvertedLinksCf(
+  sql: NeonSql,
+  telegramUserId: number,
+  userApiKey: string,
+  posts: DbPostRecord[],
+): Promise<{
+  allCached: boolean;
+  hasAnyFilenextLink: boolean;
+  convertedByPostId: Map<number, CfConvertedPostPayload>;
+}> {
+  const postLinks = new Map<number, Array<{ url: string; token: string }>>();
+  const allTokens = new Set<string>();
+
+  for (const post of posts) {
+    const links = extractFilenextShareLinksCf(post.caption, post.video_link);
+    if (links.length > 0) {
+      postLinks.set(Number(post.id), links);
+      for (const l of links) {
+        allTokens.add(l.token);
+      }
+    }
+  }
+
+  const convertedByPostId = new Map<number, CfConvertedPostPayload>();
+  if (allTokens.size === 0) {
+    return { allCached: true, hasAnyFilenextLink: false, convertedByPostId };
+  }
+
+  const userKeyHash = await sha256HexCf(userApiKey);
+  const tokenList = Array.from(allTokens);
+
+  let cachedRows: Array<{ source_token: string; converted_url: string }> = [];
+  try {
+    cachedRows = (await sql`
+      SELECT source_token, converted_url
+      FROM converted_links
+      WHERE telegram_user_id = ${String(telegramUserId)}::bigint
+        AND user_key_hash = ${userKeyHash}
+        AND source_token = ANY(${tokenList}::text[])
+    `) as Array<{ source_token: string; converted_url: string }>;
+  } catch {
+    return { allCached: false, hasAnyFilenextLink: true, convertedByPostId };
+  }
+
+  const tokenToNewUrl = new Map<string, string>();
+  for (const row of cachedRows) {
+    if (row.source_token && row.converted_url) {
+      tokenToNewUrl.set(row.source_token, row.converted_url);
+    }
+  }
+
+  for (const token of allTokens) {
+    if (!tokenToNewUrl.has(token)) {
+      return { allCached: false, hasAnyFilenextLink: true, convertedByPostId };
+    }
+  }
+
+  for (const post of posts) {
+    const postId = Number(post.id);
+    const links = postLinks.get(postId);
+    if (!links || links.length === 0) continue;
+    const primaryUrl = tokenToNewUrl.get(links[0].token);
+    if (!primaryUrl) continue;
+
+    const caption = replaceFilenextUrlsInCaptionCf(
+      post.caption,
+      tokenToNewUrl,
+      post.title,
+      primaryUrl,
+    );
+    convertedByPostId.set(postId, { caption, primaryUrl });
+  }
+
+  return { allCached: true, hasAnyFilenextLink: true, convertedByPostId };
+}
+
+export interface CfUserDeliveryChannelTarget {
+  chatId: string;
+  title: string;
+}
+
+export interface CfUserDeliveryChannelSettings {
+  enabled: boolean;
+  defaultChannel: CfUserDeliveryChannelTarget | null;
+  byCategoryId: Map<number, CfUserDeliveryChannelTarget>;
+}
+
+async function getUserDeliveryChannelsCf(
+  sql: NeonSql,
+  telegramUserId: number,
+): Promise<CfUserDeliveryChannelSettings> {
+  try {
+    const [rawUserRows, rawChannelRows] = await Promise.all([
+      sql`
+        SELECT COALESCE(delivery_to_channel_enabled, TRUE) AS delivery_to_channel_enabled
+        FROM bot_users
+        WHERE telegram_id = ${String(telegramUserId)}
+        LIMIT 1
+      `,
+      sql`
+        SELECT category_id, channel_chat_id::text, channel_title
+        FROM user_delivery_channels
+        WHERE telegram_user_id = ${String(telegramUserId)}::bigint
+      `,
+    ]);
+
+    const userRows = rawUserRows as Array<{ delivery_to_channel_enabled: boolean }>;
+    const channelRows = rawChannelRows as Array<{
+      category_id: number | null;
+      channel_chat_id: string;
+      channel_title: string;
+    }>;
+
+    const enabled = userRows[0]?.delivery_to_channel_enabled !== false;
+    let defaultChannel: CfUserDeliveryChannelTarget | null = null;
+    const byCategoryId = new Map<number, CfUserDeliveryChannelTarget>();
+
+    for (const row of channelRows) {
+      const target: CfUserDeliveryChannelTarget = {
+        chatId: String(row.channel_chat_id),
+        title: row.channel_title || 'My Channel',
+      };
+      if (row.category_id === null || row.category_id === undefined) {
+        defaultChannel = target;
+      } else {
+        byCategoryId.set(Number(row.category_id), target);
+      }
+    }
+
+    return { enabled, defaultChannel, byCategoryId };
+  } catch {
+    // Table/column may not exist yet before bot schema migration runs
+    return { enabled: true, defaultChannel: null, byCategoryId: new Map() };
+  }
+}
+
+function resolvePostTargetChannelCf(
+  post: DbPostRecord,
+  settings: CfUserDeliveryChannelSettings,
+): CfUserDeliveryChannelTarget | null {
+  if (!settings.enabled) return null;
+  const catId = post.category_id ? Number(post.category_id) : null;
+  if (catId && settings.byCategoryId.has(catId)) {
+    return settings.byCategoryId.get(catId)!;
+  }
+  return settings.defaultChannel;
+}
+
+async function sendConvertedPostMessageCf(
+  botToken: string,
+  targetChatId: number | string,
+  post: DbPostRecord,
+  converted: CfConvertedPostPayload,
+): Promise<number[]> {
+  const sentIds: number[] = [];
+  const replyMarkup = {
+    inline_keyboard: [[{ text: '▶️ Open Your FileNext Link', url: converted.primaryUrl }]],
+  };
+  const safeHtmlCaption = escapeHtml(converted.caption);
+
+  if (post.thumbnail_file_id) {
+    if (safeHtmlCaption.length <= 1024) {
+      try {
+        const sent = await tgCall<{ message_id: number }>(botToken, 'sendPhoto', {
+          chat_id: targetChatId,
+          photo: post.thumbnail_file_id,
+          caption: safeHtmlCaption,
+          parse_mode: 'HTML',
+          reply_markup: replyMarkup,
+        });
+        if (sent?.message_id) sentIds.push(sent.message_id);
+        return sentIds;
+      } catch {
+        // Fall through to text message below
+      }
+    } else {
+      try {
+        const photoMsg = await tgCall<{ message_id: number }>(botToken, 'sendPhoto', {
+          chat_id: targetChatId,
+          photo: post.thumbnail_file_id,
+          caption: `<b>${escapeHtml(post.title.slice(0, 900))}</b>`,
+          parse_mode: 'HTML',
+        });
+        if (photoMsg?.message_id) sentIds.push(photoMsg.message_id);
+      } catch {
+        // Ignore photo failure and send text
+      }
+    }
+  }
+
+  const textMsg = await tgCall<{ message_id: number }>(botToken, 'sendMessage', {
+    chat_id: targetChatId,
+    text: safeHtmlCaption,
+    parse_mode: 'HTML',
+    disable_web_page_preview: true,
+    reply_markup: replyMarkup,
+  });
+  if (textMsg?.message_id) sentIds.push(textMsg.message_id);
+  return sentIds;
+}
+
 export async function deliverPostsToUserCf(
   botToken: string,
   sql: NeonSql,
   telegramUserId: number,
   posts: DbPostRecord[],
+  convertedByPostId?: Map<number, CfConvertedPostPayload>,
 ): Promise<{
   delivered: number;
   failed: number;
+  converted: number;
+  channelDelivered: number;
   deliveredPosts: Array<{ id: number; title: string }>;
 }> {
+  const channelSettings = await getUserDeliveryChannelsCf(sql, telegramUserId);
+
   let delivered = 0;
   let failed = 0;
+  let converted = 0;
+  let channelDelivered = 0;
   const deliveredIds: number[] = [];
   const deliveredPosts: Array<{ id: number; title: string }> = [];
-  const sentMessageIds: number[] = [];
+  const sentDmMessageIds: number[] = [];
+  const channelDeliveredCounts = new Map<string, number>();
+  const channelFallbacks = new Set<string>();
 
   for (let i = 0; i < posts.length; i++) {
     const post = posts[i];
-    try {
-      const copied = await tgCall<{ message_id: number }>(botToken, 'copyMessage', {
-        chat_id: telegramUserId,
-        from_chat_id: post.db_chat_id,
-        message_id: Number(post.db_message_id),
-      });
-      if (copied?.message_id) {
-        sentMessageIds.push(copied.message_id);
-      }
-      delivered += 1;
-      deliveredIds.push(Number(post.id));
-      deliveredPosts.push({ id: Number(post.id), title: String(post.title) });
-    } catch {
-      if (post.video_link) {
+    const postId = Number(post.id);
+    const convertedPayload = convertedByPostId?.get(postId);
+    const targetChannel = resolvePostTargetChannelCf(post, channelSettings);
+    let deliveredThisPost = false;
+
+    if (convertedPayload) {
+      if (targetChannel) {
         try {
-          const sent = await tgCall<{ message_id: number }>(botToken, 'sendMessage', {
-            chat_id: telegramUserId,
-            text: `<b>${escapeHtml(post.title)}</b>\n${escapeHtml(post.video_link)}`,
-            parse_mode: 'HTML',
-            disable_web_page_preview: true,
-          });
-          if (sent?.message_id) {
-            sentMessageIds.push(sent.message_id);
+          const ids = await sendConvertedPostMessageCf(
+            botToken,
+            targetChannel.chatId,
+            post,
+            convertedPayload,
+          );
+          if (ids.length > 0) {
+            delivered += 1;
+            converted += 1;
+            channelDelivered += 1;
+            channelDeliveredCounts.set(
+              targetChannel.title,
+              (channelDeliveredCounts.get(targetChannel.title) || 0) + 1,
+            );
+            deliveredIds.push(postId);
+            deliveredPosts.push({ id: postId, title: String(post.title) });
+            deliveredThisPost = true;
           }
-          delivered += 1;
-          deliveredIds.push(Number(post.id));
-          deliveredPosts.push({ id: Number(post.id), title: String(post.title) });
         } catch {
+          channelFallbacks.add(targetChannel.title);
+        }
+      }
+
+      if (!deliveredThisPost) {
+        try {
+          const ids = await sendConvertedPostMessageCf(
+            botToken,
+            telegramUserId,
+            post,
+            convertedPayload,
+          );
+          if (ids.length > 0) {
+            sentDmMessageIds.push(...ids);
+            delivered += 1;
+            converted += 1;
+            deliveredIds.push(postId);
+            deliveredPosts.push({ id: postId, title: String(post.title) });
+            deliveredThisPost = true;
+          }
+        } catch {
+          // Fall through to normal copyMessage delivery
+        }
+      }
+    }
+
+    if (!deliveredThisPost && targetChannel) {
+      try {
+        await tgCall<{ message_id: number }>(botToken, 'copyMessage', {
+          chat_id: targetChannel.chatId,
+          from_chat_id: post.db_chat_id,
+          message_id: Number(post.db_message_id),
+        });
+        delivered += 1;
+        channelDelivered += 1;
+        channelDeliveredCounts.set(
+          targetChannel.title,
+          (channelDeliveredCounts.get(targetChannel.title) || 0) + 1,
+        );
+        deliveredIds.push(postId);
+        deliveredPosts.push({ id: postId, title: String(post.title) });
+        deliveredThisPost = true;
+      } catch {
+        if (post.video_link) {
+          try {
+            await tgCall<{ message_id: number }>(botToken, 'sendMessage', {
+              chat_id: targetChannel.chatId,
+              text: `<b>${escapeHtml(post.title)}</b>\n${escapeHtml(post.video_link)}`,
+              parse_mode: 'HTML',
+              disable_web_page_preview: true,
+            });
+            delivered += 1;
+            channelDelivered += 1;
+            channelDeliveredCounts.set(
+              targetChannel.title,
+              (channelDeliveredCounts.get(targetChannel.title) || 0) + 1,
+            );
+            deliveredIds.push(postId);
+            deliveredPosts.push({ id: postId, title: String(post.title) });
+            deliveredThisPost = true;
+          } catch {
+            channelFallbacks.add(targetChannel.title);
+          }
+        } else {
+          channelFallbacks.add(targetChannel.title);
+        }
+      }
+    }
+
+    if (!deliveredThisPost) {
+      try {
+        const copied = await tgCall<{ message_id: number }>(botToken, 'copyMessage', {
+          chat_id: telegramUserId,
+          from_chat_id: post.db_chat_id,
+          message_id: Number(post.db_message_id),
+        });
+        if (copied?.message_id) {
+          sentDmMessageIds.push(copied.message_id);
+        }
+        delivered += 1;
+        deliveredIds.push(postId);
+        deliveredPosts.push({ id: postId, title: String(post.title) });
+      } catch {
+        if (post.video_link) {
+          try {
+            const sent = await tgCall<{ message_id: number }>(botToken, 'sendMessage', {
+              chat_id: telegramUserId,
+              text: `<b>${escapeHtml(post.title)}</b>\n${escapeHtml(post.video_link)}`,
+              parse_mode: 'HTML',
+              disable_web_page_preview: true,
+            });
+            if (sent?.message_id) {
+              sentDmMessageIds.push(sent.message_id);
+            }
+            delivered += 1;
+            deliveredIds.push(postId);
+            deliveredPosts.push({ id: postId, title: String(post.title) });
+          } catch {
+            failed += 1;
+          }
+        } else {
           failed += 1;
         }
-      } else {
-        failed += 1;
       }
     }
 
@@ -477,7 +939,42 @@ export async function deliverPostsToUserCf(
     `.catch(() => {});
   }
 
-  if (sentMessageIds.length > 0) {
+  if (channelDeliveredCounts.size > 0) {
+    const entries = Array.from(channelDeliveredCounts.entries());
+    const summaryText =
+      entries.length === 1
+        ? `📢 <b>Posted to your channel:</b> <b>${escapeHtml(entries[0][0])}</b> (${entries[0][1]} ${entries[0][1] === 1 ? 'post' : 'posts'})`
+        : [
+            `📢 <b>Posted to your channels (${channelDelivered} posts):</b>`,
+            ...entries.map(
+              ([title, count]) =>
+                `• <b>${escapeHtml(title)}</b> — ${count} ${count === 1 ? 'post' : 'posts'}`,
+            ),
+          ].join('\n');
+    await tgCall(botToken, 'sendMessage', {
+      chat_id: telegramUserId,
+      text: summaryText,
+      parse_mode: 'HTML',
+      disable_web_page_preview: true,
+      reply_markup: {
+        inline_keyboard: [[{ text: '📢 Manage Delivery Channels', callback_data: 'uch:menu' }]],
+      },
+    }).catch(() => {});
+  }
+
+  if (channelFallbacks.size > 0) {
+    const failedNames = Array.from(channelFallbacks)
+      .map((name) => `<b>${escapeHtml(name)}</b>`)
+      .join(', ');
+    await tgCall(botToken, 'sendMessage', {
+      chat_id: telegramUserId,
+      text: `⚠️ Could not post to ${failedNames}. Make sure this bot is still an Admin with <b>Post Messages</b> permission, then check /channels. Delivered to your chat instead.`,
+      parse_mode: 'HTML',
+      disable_web_page_preview: true,
+    }).catch(() => {});
+  }
+
+  if (sentDmMessageIds.length > 0) {
     const autoDeleteMinutes = await getAutoDeleteMinutesCf(sql).catch(
       () => DEFAULT_AUTO_DELETE_MINUTES,
     );
@@ -486,7 +983,7 @@ export async function deliverPostsToUserCf(
         const notice = await tgCall<{ message_id: number }>(botToken, 'sendMessage', {
           chat_id: telegramUserId,
           text: `<i>${
-            sentMessageIds.length === 1 ? 'This post' : `These ${sentMessageIds.length} posts`
+            sentDmMessageIds.length === 1 ? 'This post' : `These ${sentDmMessageIds.length} posts`
           } will auto-delete in ${autoDeleteMinutes} ${
             autoDeleteMinutes === 1 ? 'minute' : 'minutes'
           }.</i>`,
@@ -494,7 +991,7 @@ export async function deliverPostsToUserCf(
           disable_web_page_preview: true,
         });
         if (notice?.message_id) {
-          sentMessageIds.push(notice.message_id);
+          sentDmMessageIds.push(notice.message_id);
         }
       } catch {
         // Still schedule deletion even if notice fails
@@ -504,13 +1001,13 @@ export async function deliverPostsToUserCf(
       await sql`
         INSERT INTO scheduled_deletes (chat_id, message_id, delete_at)
         SELECT ${String(telegramUserId)}::bigint, mid, ${deleteAtIso}::timestamptz
-        FROM UNNEST(${sentMessageIds}::bigint[]) AS mid
+        FROM UNNEST(${sentDmMessageIds}::bigint[]) AS mid
         ON CONFLICT (chat_id, message_id) DO UPDATE SET delete_at = EXCLUDED.delete_at
       `.catch(() => {});
     }
   }
 
-  return { delivered, failed, deliveredPosts };
+  return { delivered, failed, converted, channelDelivered, deliveredPosts };
 }
 
 export interface CfForceSubChannel {

@@ -175,6 +175,9 @@ async function initTelegramTransport(): Promise<void> {
       { command: 'start', description: 'Open catalog or start bot' },
       { command: 'search', description: 'Search posts by title' },
       { command: 'recent', description: 'Browse recent posts' },
+      { command: 'api', description: 'Connect your FileNext API key' },
+      { command: 'channels', description: 'Set your own delivery channels' },
+      { command: 'convert', description: 'Convert a FileNext link to yours' },
       { command: 'admin', description: 'Admin control panel' },
     ]).catch(() => {});
 
@@ -537,12 +540,20 @@ async function createApp() {
           verified.user,
         );
         if (result.delivered > 0) {
+          const msg =
+            result.channelDelivered > 0
+              ? result.converted > 0
+                ? 'Converted & posted to your channel'
+                : 'Posted to your channel'
+              : result.converted > 0
+                ? 'Converted & sent to your Telegram chat'
+                : 'Sent to your Telegram chat';
           const payload: DeliverResponse = {
             ok: true,
             deliveredCount: result.delivered,
             failedCount: result.failed,
             mode: 'telegram',
-            message: 'Sent to your Telegram chat',
+            message: msg,
           };
           res.json(payload);
           return;
@@ -681,12 +692,23 @@ async function createApp() {
           verified.user,
         );
         if (result.delivered > 0) {
+          const plural = result.delivered === 1 ? '' : 's';
+          const msg =
+            result.channelDelivered === result.delivered
+              ? result.converted > 0
+                ? `Converted & posted ${result.delivered} post${plural} to your channel(s)`
+                : `Posted ${result.delivered} post${plural} to your channel(s)`
+              : result.channelDelivered > 0
+                ? `Delivered ${result.delivered} post${plural} (${result.channelDelivered} to your channel(s))`
+                : result.converted > 0
+                  ? `Converted & sent ${result.delivered} post${plural} to your Telegram chat`
+                  : `Sent ${result.delivered} post${plural} to your Telegram chat`;
           const payload: DeliverResponse = {
             ok: true,
             deliveredCount: result.delivered,
             failedCount: result.failed,
             mode: 'telegram',
-            message: `Sent ${result.delivered} post${result.delivered === 1 ? '' : 's'} to your Telegram chat`,
+            message: msg,
           };
           res.json(payload);
           return;

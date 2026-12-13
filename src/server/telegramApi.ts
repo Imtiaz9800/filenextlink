@@ -179,6 +179,20 @@ export async function sendMessage(
   });
 }
 
+export async function sendPhoto(
+  chatId: number | string,
+  photo: string,
+  caption?: string,
+  extra?: Record<string, unknown>,
+): Promise<TelegramMessage> {
+  return tgCall<TelegramMessage>('sendPhoto', {
+    chat_id: chatId,
+    photo,
+    ...(caption ? { caption: caption.slice(0, 1024), parse_mode: 'HTML' } : {}),
+    ...extra,
+  });
+}
+
 export async function editMessageText(
   chatId: number | string,
   messageId: number,
@@ -287,6 +301,7 @@ export interface TelegramChatInfo extends TelegramChat {
 export interface TelegramChatMember {
   status: 'creator' | 'administrator' | 'member' | 'restricted' | 'left' | 'kicked';
   is_member?: boolean;
+  can_post_messages?: boolean;
   user?: TelegramUser;
 }
 

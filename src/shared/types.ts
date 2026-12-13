@@ -56,6 +56,7 @@ export interface DbPostRecord {
   thumbnail_file_id: string | null;
   thumbnail_url: string | null;
   video_link: string | null;
+  filenext_file_id?: string | null;
   source_chat_id: string | null;
   source_message_id: number | null;
   db_chat_id: string;
@@ -75,6 +76,9 @@ export interface BotStats {
   dbChannelId: string | null;
   sourceChannelId: string | null;
   logChannelId: string | null;
+  developerKeyConfigured: boolean;
+  connectedApiUsers: number;
+  convertedLinksCount: number;
   autoIndex: boolean;
   topPosts: Array<{ id: number; title: string; deliverCount: number }>;
 }

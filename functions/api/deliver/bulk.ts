@@ -1,16 +1,20 @@
 import type { DeliverResponse } from '../../../src/shared/types';
 import {
+  type CfConvertedPostPayload,
   type CfPagesContext,
   MAX_BULK_SELECTION,
   createBulkBatchCf,
   deliverPostsToUserCf,
   ensureBotUsername,
   getBotToken,
+  getConfiguredDeveloperApiKeyCf,
   getMissingForceSubChannelsCf,
   getPostsByIdsCf,
   getSql,
+  getUserFilenextConfigCf,
   isUserBannedCf,
   jsonResponse,
+  resolveCachedConvertedLinksCf,
   sendFileDeliveryLogCf,
   sendForceSubPromptCf,
   sendNewUserLogCf,
@@ -115,21 +119,72 @@ export async function onRequestPost(context: CfPagesContext): Promise<Response> 
         );
       }
 
-      const result = await deliverPostsToUserCf(botToken, sql, verified.user.id, posts);
+      let convertedByPostId: Map<number, CfConvertedPostPayload> | undefined;
+      const [userFilenextConfig, developerKey] = await Promise.all([
+        getUserFilenextConfigCf(sql, verified.user.id),
+        getConfiguredDeveloperApiKeyCf(sql, context.env),
+      ]);
+
+      if (userFilenextConfig?.apiKey && userFilenextConfig.convertEnabled && developerKey) {
+        const resolved = await resolveCachedConvertedLinksCf(
+          sql,
+          verified.user.id,
+          userFilenextConfig.apiKey,
+          posts,
+        );
+        if (!resolved.allCached && botUsername) {
+          const batchToken = await createBulkBatchCf(
+            sql,
+            posts.map((p) => Number(p.id)),
+          );
+          const deepLink = `https://t.me/${encodeURIComponent(botUsername)}?start=batch_${batchToken}`;
+          const payload: DeliverResponse = {
+            ok: true,
+            deliveredCount: posts.length,
+            deepLink,
+            mode: 'deeplink',
+            message: `Open in Telegram bot to convert ${posts.length} post${posts.length === 1 ? '' : 's'} to your FileNext account`,
+          };
+          return jsonResponse(payload);
+        }
+        if (resolved.allCached && resolved.convertedByPostId.size > 0) {
+          convertedByPostId = resolved.convertedByPostId;
+        }
+      }
+
+      const result = await deliverPostsToUserCf(
+        botToken,
+        sql,
+        verified.user.id,
+        posts,
+        convertedByPostId,
+      );
       if (result.delivered > 0) {
         runBg(
           sendFileDeliveryLogCf(botToken, sql, context.env, {
             user: verified.user,
             posts: result.deliveredPosts,
             via: 'miniapp',
+            convertedCount: result.converted,
           }),
         );
+        const plural = result.delivered === 1 ? '' : 's';
+        const msg =
+          result.channelDelivered === result.delivered
+            ? result.converted > 0
+              ? `Converted & posted ${result.delivered} post${plural} to your channel(s)`
+              : `Posted ${result.delivered} post${plural} to your channel(s)`
+            : result.channelDelivered > 0
+              ? `Delivered ${result.delivered} post${plural} (${result.channelDelivered} to your channel(s))`
+              : result.converted > 0
+                ? `Converted & sent ${result.delivered} post${plural} to your Telegram chat`
+                : `Sent ${result.delivered} post${plural} to your Telegram chat`;
         const payload: DeliverResponse = {
           ok: true,
           deliveredCount: result.delivered,
           failedCount: result.failed,
           mode: 'telegram',
-          message: `Sent ${result.delivered} post${result.delivered === 1 ? '' : 's'} to your Telegram chat`,
+          message: msg,
         };
         return jsonResponse(payload);
       }

@@ -1,5 +1,7 @@
 import {
+  type UserDeliveryChannelSettings,
   clearAllPosts,
+  clearAllUserDeliveryChannels,
   createCategory,
   deleteCategory,
   deleteForceSubChannelByChatId,
@@ -8,19 +10,26 @@ import {
   findCategoryBySourceChatId,
   findForceSubChannelByChatId,
   findPostByChannelMessage,
+  findPostByShareToken,
   getAllActiveUserIds,
   getAutoDeleteMinutes,
   getBotUserById,
   getBulkBatch,
+  getCachedConvertedLink,
   getCategoryById,
   getConfiguredDbChannelId,
+  getConfiguredDeveloperApiKey,
   getConfiguredLogChannelId,
   getConfiguredSourceChannelId,
+  getFilenextConversionStats,
   getForceSubChannelById,
   getHighestSourceMessageId,
   getPostById,
   getPostsByIds,
   getStats,
+  getUserConversionCount,
+  getUserDeliveryChannelSettings,
+  getUserFilenextConfig,
   isAutoIndexEnabled,
   isForceSubEnabled,
   isUserBanned,
@@ -29,18 +38,38 @@ import {
   listPosts,
   logDeliveries,
   popDueScheduledDeletes,
+  removeUserDeliveryChannel,
+  removeUserFilenextApiKey,
   renameCategory,
   reparseAllPostTitles,
+  saveConvertedLink,
+  saveUserFilenextApiKey,
   scheduleMessagesForDeletion,
   setCategorySourceChannel,
   setSetting,
   setUserBanned,
+  setUserDeliveryChannel,
+  setUserDeliveryChannelEnabled,
+  setUserFilenextConvertEnabled,
   updateForceSubInviteLink,
+  updatePostFilenextFileId,
   updatePostTitle,
   upsertBotUser,
   upsertForceSubChannel,
   upsertPost,
 } from './db.ts';
+import {
+  convertFilenextShareLink,
+  extractFilenextShareLinks,
+  formatMicrosUsd,
+  getFilenextDeveloperStats,
+  hashFilenextApiKey,
+  isValidFilenextApiKey,
+  maskFilenextApiKey,
+  parseFilenextShareUrl,
+  replaceFilenextUrlsInCaption,
+  verifyFilenextUserKey,
+} from './filenextApi.ts';
 import {
   cancelActiveIndexJob,
   getActiveIndexJob,
@@ -70,7 +99,9 @@ import {
   getBotToken,
   getChat,
   getChatMember,
+  getMe,
   sendMessage,
+  sendPhoto,
   tgCall,
 } from './telegramApi.ts';
 import {
@@ -103,6 +134,7 @@ type PendingAdminAction =
   | { type: 'cat_from_forward'; sourceChatId: string; sourceTitle: string; lastMessageId: number }
   | { type: 'fsub_add' }
   | { type: 'setlog' }
+  | { type: 'setdevkey' }
   | { type: 'ban_user_id' }
   | { type: 'unban_user_id' }
   | { type: 'broadcast' };
@@ -117,8 +149,28 @@ function parsePostIdInput(raw: string): number | null {
 
 const pendingForwardByAdmin = new Map<number, PendingForwardTarget>();
 const pendingAdminAction = new Map<number, PendingAdminAction>();
+const pendingUserKeyInput = new Set<number>();
+const pendingUserChannelInput = new Map<
+  number,
+  { categoryId: number | null; categoryName: string }
+>();
 const searchCache = new Map<string, string>();
 let searchCacheSeq = 0;
+let runtimeBotId: number | null = null;
+
+async function getRuntimeBotId(): Promise<number | null> {
+  if (runtimeBotId !== null) return runtimeBotId;
+  try {
+    const me = await getMe();
+    if (me?.id) {
+      runtimeBotId = me.id;
+      return runtimeBotId;
+    }
+  } catch {
+    // Ignore transient getMe failure
+  }
+  return null;
+}
 
 function storeSearchQuery(query: string): string {
   searchCacheSeq = (searchCacheSeq + 1) % 10000;
@@ -232,6 +284,7 @@ export async function sendFileDeliveryLog(params: {
   } | null;
   posts: Array<{ id: number; title: string }>;
   via: 'miniapp' | 'bot' | 'deeplink';
+  convertedCount?: number;
 }): Promise<void> {
   if (params.posts.length === 0) return;
   try {
@@ -260,7 +313,11 @@ export async function sendFileDeliveryLog(params: {
       '',
       `User: ${formatUserDisplay(params.userId, userRecord)}`,
       `Via: <code>${viaLabel}</code>`,
-      `Count: <b>${params.posts.length} ${params.posts.length === 1 ? 'post' : 'posts'}</b>`,
+      `Count: <b>${params.posts.length} ${params.posts.length === 1 ? 'post' : 'posts'}</b>${
+        params.convertedCount && params.convertedCount > 0
+          ? ` · Converted: <b>${params.convertedCount}</b>`
+          : ''
+      }`,
       '',
       ...postLines,
       '',
@@ -275,6 +332,258 @@ export async function sendFileDeliveryLog(params: {
   }
 }
 
+function resolvePostTargetChannel(
+  post: DbPostRecord,
+  settings: UserDeliveryChannelSettings,
+): { chatId: string; title: string } | null {
+  if (!settings.enabled) return null;
+  if (post.category_id && settings.byCategoryId.has(post.category_id)) {
+    const ch = settings.byCategoryId.get(post.category_id)!;
+    return { chatId: ch.channelChatId, title: ch.channelTitle };
+  }
+  if (settings.defaultChannel) {
+    return {
+      chatId: settings.defaultChannel.channelChatId,
+      title: settings.defaultChannel.channelTitle,
+    };
+  }
+  return null;
+}
+
+async function sendConvertedPostMessage(
+  targetChatId: number | string,
+  post: DbPostRecord,
+  convertedCaption: string,
+  primaryNewUrl: string,
+): Promise<number[]> {
+  const sentIds: number[] = [];
+  const replyMarkup = {
+    inline_keyboard: [[{ text: '▶️ Open Your FileNext Link', url: primaryNewUrl }]],
+  };
+  const safeHtmlCaption = escapeHtml(convertedCaption);
+
+  if (post.thumbnail_file_id) {
+    if (safeHtmlCaption.length <= 1024) {
+      try {
+        const sent = await sendPhoto(targetChatId, post.thumbnail_file_id, safeHtmlCaption, {
+          reply_markup: replyMarkup,
+        });
+        if (sent?.message_id) sentIds.push(sent.message_id);
+        return sentIds;
+      } catch {
+        // Fall through to text message below
+      }
+    } else {
+      try {
+        const photoMsg = await sendPhoto(
+          targetChatId,
+          post.thumbnail_file_id,
+          `<b>${escapeHtml(post.title.slice(0, 900))}</b>`,
+        );
+        if (photoMsg?.message_id) sentIds.push(photoMsg.message_id);
+      } catch {
+        // Ignore photo failure and send text
+      }
+    }
+  }
+
+  const textMsg = await sendMessage(targetChatId, safeHtmlCaption, {
+    reply_markup: replyMarkup,
+  });
+  if (textMsg?.message_id) sentIds.push(textMsg.message_id);
+  return sentIds;
+}
+
+async function tryDeliverConvertedPost(
+  telegramUserId: number,
+  post: DbPostRecord,
+  userApiKey: string,
+  developerApiKey: string,
+  targetChannel?: { chatId: string; title: string } | null,
+): Promise<{
+  handled: boolean;
+  converted: boolean;
+  sentDmMessageIds: number[];
+  deliveredToChannel: boolean;
+  channelFallback: boolean;
+  authFailed?: boolean;
+}> {
+  const shareLinks = extractFilenextShareLinks(post.caption, post.video_link);
+  if (shareLinks.length === 0) {
+    return {
+      handled: false,
+      converted: false,
+      sentDmMessageIds: [],
+      deliveredToChannel: false,
+      channelFallback: false,
+    };
+  }
+
+  const userKeyHash = hashFilenextApiKey(userApiKey);
+  const tokenToNewUrl = new Map<string, string>();
+  let statusMsgId: number | null = null;
+  let lastProgressPct = -1;
+
+  for (let idx = 0; idx < shareLinks.length; idx++) {
+    const link = shareLinks[idx];
+    const cached = await getCachedConvertedLink(telegramUserId, link.token, userKeyHash);
+    if (cached) {
+      tokenToNewUrl.set(link.token, cached.convertedUrl);
+      continue;
+    }
+
+    if (!statusMsgId) {
+      try {
+        const statusMsg = await sendMessage(
+          telegramUserId,
+          `⏳ Converting <b>${escapeHtml(post.title.slice(0, 80))}</b> to your FileNext account…`,
+        );
+        statusMsgId = statusMsg.message_id;
+      } catch {
+        // Non-fatal
+      }
+    }
+
+    const res = await convertFilenextShareLink({
+      shareUrl: link.url,
+      userApiKey,
+      developerApiKey,
+      fallbackTitle: post.title,
+      knownFileId: idx === 0 ? post.filenext_file_id : null,
+      onProgress: (pct) => {
+        if (statusMsgId && pct >= lastProgressPct + 15 && pct < 100) {
+          lastProgressPct = pct;
+          void editMessageText(
+            telegramUserId,
+            statusMsgId,
+            `⏳ Converting <b>${escapeHtml(post.title.slice(0, 80))}</b> to your FileNext account… <b>${pct}%</b>`,
+          ).catch(() => {});
+        }
+      },
+    });
+
+    if (res.ok && res.convertedUrl) {
+      tokenToNewUrl.set(link.token, res.convertedUrl);
+      if (idx === 0 && res.sourceFileId && !post.filenext_file_id) {
+        void updatePostFilenextFileId(post.id, res.sourceFileId);
+      }
+      await saveConvertedLink({
+        telegramUserId,
+        postId: post.id,
+        sourceToken: link.token,
+        userKeyHash,
+        convertedUrl: res.convertedUrl,
+        convertedFileId: res.fileId ?? null,
+        developerStatus: res.developerStatus ?? null,
+      });
+    } else {
+      if (statusMsgId) {
+        await deleteMessage(telegramUserId, statusMsgId).catch(() => {});
+        statusMsgId = null;
+      }
+      const isAuthErr =
+        res.code === 'invalid_user_key' ||
+        (res.error || '').toLowerCase().includes('401') ||
+        (res.error || '').toLowerCase().includes('unauthorized');
+      if (isAuthErr) {
+        await sendMessage(
+          telegramUserId,
+          '⚠️ Your connected FileNext API key was rejected (invalid or revoked).\n\nReconnect a valid key via /api to keep converting links to your own account.',
+          {
+            reply_markup: {
+              inline_keyboard: [[{ text: '🔑 Update API Key', callback_data: 'api:menu' }]],
+            },
+          },
+        ).catch(() => {});
+        return {
+          handled: false,
+          converted: false,
+          sentDmMessageIds: [],
+          deliveredToChannel: false,
+          channelFallback: false,
+          authFailed: true,
+        };
+      }
+      console.warn(`FileNext convert failed for post #${post.id}:`, res.error);
+      return {
+        handled: false,
+        converted: false,
+        sentDmMessageIds: [],
+        deliveredToChannel: false,
+        channelFallback: false,
+      };
+    }
+  }
+
+  if (statusMsgId) {
+    await deleteMessage(telegramUserId, statusMsgId).catch(() => {});
+  }
+
+  const primaryNewUrl = tokenToNewUrl.get(shareLinks[0].token);
+  if (!primaryNewUrl) {
+    return {
+      handled: false,
+      converted: false,
+      sentDmMessageIds: [],
+      deliveredToChannel: false,
+      channelFallback: false,
+    };
+  }
+
+  const convertedCaption = replaceFilenextUrlsInCaption(
+    post.caption,
+    tokenToNewUrl,
+    post.title,
+    primaryNewUrl,
+  );
+
+  if (targetChannel) {
+    try {
+      await sendConvertedPostMessage(targetChannel.chatId, post, convertedCaption, primaryNewUrl);
+      return {
+        handled: true,
+        converted: true,
+        sentDmMessageIds: [],
+        deliveredToChannel: true,
+        channelFallback: false,
+      };
+    } catch (channelErr) {
+      console.warn(
+        `Channel converted delivery failed for user ${telegramUserId} -> ${targetChannel.chatId}:`,
+        channelErr instanceof Error ? channelErr.message : channelErr,
+      );
+      const dmSentIds = await sendConvertedPostMessage(
+        telegramUserId,
+        post,
+        convertedCaption,
+        primaryNewUrl,
+      );
+      return {
+        handled: true,
+        converted: true,
+        sentDmMessageIds: dmSentIds,
+        deliveredToChannel: false,
+        channelFallback: true,
+      };
+    }
+  }
+
+  const sentIds = await sendConvertedPostMessage(
+    telegramUserId,
+    post,
+    convertedCaption,
+    primaryNewUrl,
+  );
+
+  return {
+    handled: true,
+    converted: true,
+    sentDmMessageIds: sentIds,
+    deliveredToChannel: false,
+    channelFallback: false,
+  };
+}
+
 export async function deliverPostsToTelegramUser(
   telegramUserId: number,
   postIds: number[],
@@ -284,50 +593,146 @@ export async function deliverPostsToTelegramUser(
     last_name?: string;
     username?: string;
   },
-): Promise<{ delivered: number; failed: number }> {
+): Promise<{ delivered: number; failed: number; converted: number; channelDelivered: number }> {
   const limitedIds = postIds.slice(0, MAX_BULK_SELECTION);
-  const posts = await getPostsByIds(limitedIds);
+  const [posts, userFilenextConfig, developerApiKey, channelSettings] = await Promise.all([
+    getPostsByIds(limitedIds),
+    getUserFilenextConfig(telegramUserId),
+    getConfiguredDeveloperApiKey(),
+    getUserDeliveryChannelSettings(telegramUserId),
+  ]);
   if (posts.length === 0) {
-    return { delivered: 0, failed: limitedIds.length };
+    return { delivered: 0, failed: limitedIds.length, converted: 0, channelDelivered: 0 };
   }
+
+  let canConvert = Boolean(
+    userFilenextConfig?.apiKey &&
+      userFilenextConfig.convertEnabled &&
+      developerApiKey,
+  );
 
   let delivered = 0;
   let failed = 0;
+  let converted = 0;
+  let channelDelivered = 0;
   const deliveredIds: number[] = [];
   const deliveredPosts: Array<{ id: number; title: string }> = [];
-  const sentMessageIds: number[] = [];
+  const sentDmMessageIds: number[] = [];
+  const channelDeliveredCounts = new Map<string, number>();
+  const channelFallbacks = new Set<string>();
 
   for (let i = 0; i < posts.length; i++) {
     const post = posts[i];
-    try {
-      const copied = await copyMessage(telegramUserId, post.db_chat_id, post.db_message_id);
-      if (copied?.message_id) {
-        sentMessageIds.push(copied.message_id);
-      }
-      delivered += 1;
-      deliveredIds.push(post.id);
-      deliveredPosts.push({ id: post.id, title: post.title });
-    } catch (err) {
-      // Fallback if copyMessage fails (e.g. post missing in DB channel): send title + link
-      if (post.video_link) {
-        try {
-          const sent = await sendMessage(
-            telegramUserId,
-            `<b>${escapeHtml(post.title)}</b>\n${escapeHtml(post.video_link)}`,
-          );
-          if (sent?.message_id) {
-            sentMessageIds.push(sent.message_id);
-          }
+    const targetChannel = resolvePostTargetChannel(post, channelSettings);
+    let deliveredThisPost = false;
+
+    if (canConvert && userFilenextConfig?.apiKey && developerApiKey) {
+      try {
+        const conv = await tryDeliverConvertedPost(
+          telegramUserId,
+          post,
+          userFilenextConfig.apiKey,
+          developerApiKey,
+          targetChannel,
+        );
+        if (conv.authFailed) {
+          // Stop trying conversion for remaining posts in this batch
+          canConvert = false;
+        }
+        if (conv.handled) {
+          sentDmMessageIds.push(...conv.sentDmMessageIds);
           delivered += 1;
+          if (conv.converted) converted += 1;
+          if (conv.deliveredToChannel && targetChannel) {
+            channelDelivered += 1;
+            channelDeliveredCounts.set(
+              targetChannel.title,
+              (channelDeliveredCounts.get(targetChannel.title) || 0) + 1,
+            );
+          } else if (conv.channelFallback && targetChannel) {
+            channelFallbacks.add(targetChannel.title);
+          }
           deliveredIds.push(post.id);
           deliveredPosts.push({ id: post.id, title: post.title });
-        } catch (fallbackErr) {
-          console.error(`Fallback delivery failed for post #${post.id}:`, fallbackErr);
+          deliveredThisPost = true;
+        }
+      } catch (err) {
+        console.error(`Converted delivery error for post #${post.id}:`, err);
+      }
+    }
+
+    if (!deliveredThisPost && targetChannel) {
+      try {
+        await copyMessage(targetChannel.chatId, post.db_chat_id, post.db_message_id);
+        delivered += 1;
+        channelDelivered += 1;
+        channelDeliveredCounts.set(
+          targetChannel.title,
+          (channelDeliveredCounts.get(targetChannel.title) || 0) + 1,
+        );
+        deliveredIds.push(post.id);
+        deliveredPosts.push({ id: post.id, title: post.title });
+        deliveredThisPost = true;
+      } catch (chErr) {
+        if (post.video_link) {
+          try {
+            await sendMessage(
+              targetChannel.chatId,
+              `<b>${escapeHtml(post.title)}</b>\n${escapeHtml(post.video_link)}`,
+            );
+            delivered += 1;
+            channelDelivered += 1;
+            channelDeliveredCounts.set(
+              targetChannel.title,
+              (channelDeliveredCounts.get(targetChannel.title) || 0) + 1,
+            );
+            deliveredIds.push(post.id);
+            deliveredPosts.push({ id: post.id, title: post.title });
+            deliveredThisPost = true;
+          } catch {
+            channelFallbacks.add(targetChannel.title);
+          }
+        } else {
+          console.warn(
+            `Channel delivery failed for user ${telegramUserId} -> ${targetChannel.chatId}:`,
+            chErr instanceof Error ? chErr.message : chErr,
+          );
+          channelFallbacks.add(targetChannel.title);
+        }
+      }
+    }
+
+    if (!deliveredThisPost) {
+      try {
+        const copied = await copyMessage(telegramUserId, post.db_chat_id, post.db_message_id);
+        if (copied?.message_id) {
+          sentDmMessageIds.push(copied.message_id);
+        }
+        delivered += 1;
+        deliveredIds.push(post.id);
+        deliveredPosts.push({ id: post.id, title: post.title });
+      } catch (err) {
+        // Fallback if copyMessage fails (e.g. post missing in DB channel): send title + link
+        if (post.video_link) {
+          try {
+            const sent = await sendMessage(
+              telegramUserId,
+              `<b>${escapeHtml(post.title)}</b>\n${escapeHtml(post.video_link)}`,
+            );
+            if (sent?.message_id) {
+              sentDmMessageIds.push(sent.message_id);
+            }
+            delivered += 1;
+            deliveredIds.push(post.id);
+            deliveredPosts.push({ id: post.id, title: post.title });
+          } catch (fallbackErr) {
+            console.error(`Fallback delivery failed for post #${post.id}:`, fallbackErr);
+            failed += 1;
+          }
+        } else {
+          console.error(`Failed to deliver post #${post.id}:`, err);
           failed += 1;
         }
-      } else {
-        console.error(`Failed to deliver post #${post.id}:`, err);
-        failed += 1;
       }
     }
 
@@ -343,32 +748,62 @@ export async function deliverPostsToTelegramUser(
       user: userInfo ?? null,
       posts: deliveredPosts,
       via,
+      convertedCount: converted,
     });
   }
 
-  if (sentMessageIds.length > 0) {
+  if (channelDeliveredCounts.size > 0) {
+    const entries = Array.from(channelDeliveredCounts.entries());
+    const summaryText =
+      entries.length === 1
+        ? `📢 <b>Posted to your channel:</b> <b>${escapeHtml(entries[0][0])}</b> (${entries[0][1]} ${entries[0][1] === 1 ? 'post' : 'posts'})`
+        : [
+            `📢 <b>Posted to your channels (${channelDelivered} posts):</b>`,
+            ...entries.map(
+              ([title, count]) =>
+                `• <b>${escapeHtml(title)}</b> — ${count} ${count === 1 ? 'post' : 'posts'}`,
+            ),
+          ].join('\n');
+    await sendMessage(telegramUserId, summaryText, {
+      reply_markup: {
+        inline_keyboard: [[{ text: '📢 Manage Delivery Channels', callback_data: 'uch:menu' }]],
+      },
+    }).catch(() => {});
+  }
+
+  if (channelFallbacks.size > 0) {
+    const failedNames = Array.from(channelFallbacks)
+      .map((name) => `<b>${escapeHtml(name)}</b>`)
+      .join(', ');
+    await sendMessage(
+      telegramUserId,
+      `⚠️ Could not post to ${failedNames}. Make sure this bot is still an Admin with <b>Post Messages</b> permission, then check /channels. Delivered to your chat instead.`,
+    ).catch(() => {});
+  }
+
+  if (sentDmMessageIds.length > 0) {
     const autoDeleteMinutes = await getAutoDeleteMinutes();
     if (autoDeleteMinutes > 0) {
       try {
         const notice = await sendMessage(
           telegramUserId,
           `<i>${
-            sentMessageIds.length === 1 ? 'This post' : `These ${sentMessageIds.length} posts`
+            sentDmMessageIds.length === 1 ? 'This post' : `These ${sentDmMessageIds.length} posts`
           } will auto-delete in ${autoDeleteMinutes} ${
             autoDeleteMinutes === 1 ? 'minute' : 'minutes'
           }.</i>`,
         );
         if (notice?.message_id) {
-          sentMessageIds.push(notice.message_id);
+          sentDmMessageIds.push(notice.message_id);
         }
       } catch {
         // Still schedule deletion of the delivered posts even if notice fails
       }
-      await scheduleMessagesForDeletion(telegramUserId, sentMessageIds, autoDeleteMinutes);
+      await scheduleMessagesForDeletion(telegramUserId, sentDmMessageIds, autoDeleteMinutes);
     }
   }
 
-  return { delivered, failed };
+  return { delivered, failed, converted, channelDelivered };
 }
 
 export function startAutoDeleteSweeper(): () => void {
@@ -413,14 +848,120 @@ export function startAutoDeleteSweeper(): () => void {
   };
 }
 
-function buildMiniAppMarkup(): { inline_keyboard: TelegramInlineKeyboardButton[][] } | undefined {
+function buildMiniAppMarkup(
+  apiConnected = false,
+  deliveryChannelCount = 0,
+): {
+  inline_keyboard: TelegramInlineKeyboardButton[][];
+} {
+  const rows: TelegramInlineKeyboardButton[][] = [];
   const webAppUrl = getWebAppUrl();
-  if (!webAppUrl) return undefined;
-  return {
-    inline_keyboard: [
-      [{ text: 'Open Catalog Mini App', web_app: { url: webAppUrl } }],
-    ],
-  };
+  if (webAppUrl) {
+    rows.push([{ text: '🎬 Open Catalog Mini App', web_app: { url: webAppUrl } }]);
+  }
+  rows.push([
+    {
+      text: apiConnected ? '⚙️ Manage My FileNext API' : '🔑 Connect My FileNext API',
+      callback_data: 'api:menu',
+    },
+  ]);
+  rows.push([
+    {
+      text:
+        deliveryChannelCount > 0
+          ? `📢 My Delivery Channels (${deliveryChannelCount})`
+          : '📢 Set My Delivery Channels',
+      callback_data: 'uch:menu',
+    },
+  ]);
+  return { inline_keyboard: rows };
+}
+
+function buildWelcomeMessage(
+  firstName?: string | null,
+  apiStatus: 'active' | 'paused' | 'disconnected' = 'disconnected',
+  channelStatus: { count: number; enabled: boolean } = { count: 0, enabled: true },
+): string {
+  const greeting = firstName?.trim()
+    ? `👋 <b>Welcome, ${escapeHtml(firstName.trim())}!</b>`
+    : '👋 <b>Welcome to FileNext Bot!</b>';
+
+  const apiStatusLine =
+    apiStatus === 'active'
+      ? '🟢 <b>Auto-Convert:</b> <code>Active</code> — videos convert to your own FileNext links automatically.'
+      : apiStatus === 'paused'
+        ? '⏸ <b>Auto-Convert:</b> <code>Paused</code> — key saved; resume anytime in /api.'
+        : '⚪ <b>Auto-Convert:</b> <code>Not Connected</code> — connect your key in /api to get your own links.';
+
+  const channelStatusLine =
+    channelStatus.count === 0
+      ? '⚪ <b>Delivery Channels:</b> <code>Direct Chat</code> — set channels in /channels to auto-post.'
+      : channelStatus.enabled
+        ? `🟢 <b>Delivery Channels:</b> <code>${channelStatus.count} Active</code> — posts route straight to your channels.`
+        : `⏸ <b>Delivery Channels:</b> <code>${channelStatus.count} Paused</code> — delivering to your chat for now.`;
+
+  return [
+    greeting,
+    '<i>Search the entire video catalog, browse by category, convert FileNext links to your account, and auto-post straight into your own Telegram channels.</i>',
+    '',
+    '━━━━━━━━━━━━━━━━━━━━',
+    '🔍 <b>Search &amp; Browse</b>',
+    '• Type any <b>keyword</b> in chat to search posts instantly',
+    '• Tap <b>🎬 Open Catalog Mini App</b> for thumbnails, categories &amp; bulk select',
+    '• Use /recent to browse the newest uploads',
+    '',
+    '🔑 <b>Your Own FileNext Links</b>',
+    '• Connect your API key via /api or <code>/key fn_live_...</code>',
+    '• Every catalog video auto-converts to <b>your own FileNext link</b>',
+    '• Paste any FileNext link directly here (or use /convert) for instant conversion',
+    '',
+    '📢 <b>Auto-Post to Your Channels (Category-Wise)</b>',
+    '• Set a <b>Default Channel</b> or a separate channel for <b>each category</b> in /channels',
+    '• Posts sent to your channels stay permanently (no auto-delete)',
+    '',
+    `<blockquote>${apiStatusLine}\n${channelStatusLine}</blockquote>`,
+    '━━━━━━━━━━━━━━━━━━━━',
+    '📌 <b>Quick Commands</b>',
+    '• /api — Connect, test, or manage your FileNext API key',
+    '• /channels — Set default &amp; per-category delivery channels',
+    '• /convert <code>&lt;link&gt;</code> — Convert any FileNext link directly',
+    '• /recent — View the latest catalog posts',
+    '',
+    '👇 <i>Tap a button below or send a keyword to start searching:</i>',
+  ].join('\n');
+}
+
+async function sendWelcomeMessage(
+  chatId: number,
+  userId: number,
+  firstName?: string | null,
+): Promise<void> {
+  const [config, channelSettings] = await Promise.all([
+    getUserFilenextConfig(userId).catch(() => null),
+    getUserDeliveryChannelSettings(userId).catch(() => ({
+      enabled: true,
+      defaultChannel: null,
+      byCategoryId: new Map(),
+      channels: [],
+    })),
+  ]);
+  const hasKey = Boolean(config?.apiKey);
+  const apiStatus = hasKey
+    ? config?.convertEnabled
+      ? 'active'
+      : 'paused'
+    : 'disconnected';
+
+  await sendMessage(
+    chatId,
+    buildWelcomeMessage(firstName, apiStatus, {
+      count: channelSettings.channels.length,
+      enabled: channelSettings.enabled,
+    }),
+    {
+      reply_markup: buildMiniAppMarkup(hasKey, channelSettings.channels.length),
+    },
+  );
 }
 
 async function generateChannelInviteLink(
@@ -675,6 +1216,7 @@ async function sendAdminPanel(chatId: number, editMessageId?: number): Promise<v
     `Default Source: <code>${escapeHtml(stats.sourceChannelId || 'Not set')}</code>`,
     `Log Channel: <code>${escapeHtml(stats.logChannelId || 'Not set')}</code>`,
     `Force Sub: <b>${fsubStatus}</b>`,
+    `FileNext Dev API: <b>${stats.developerKeyConfigured ? 'Connected' : 'Not set'}</b> · API Users: <b>${stats.connectedApiUsers}</b> · Converted: <b>${stats.convertedLinksCount}</b>`,
     `Auto-Index: <b>${stats.autoIndex ? 'ON' : 'OFF'}</b> · Auto-Delete: <b>${autoDeleteMinutes > 0 ? `${autoDeleteMinutes}m` : 'OFF'}</b>`,
     job?.running
       ? `Indexer: <b>Running (${job.currentId}/${job.endId})</b>`
@@ -691,15 +1233,18 @@ async function sendAdminPanel(chatId: number, editMessageId?: number): Promise<v
       { text: `🔒 Force Sub (${forceSubChannels.length})`, callback_data: 'admin:fsub' },
     ],
     [
-      { text: '🗂 Set DB Channel', callback_data: 'admin:setdb' },
-      { text: '📡 Set Source', callback_data: 'admin:setsource' },
-    ],
-    [
+      {
+        text: stats.developerKeyConfigured ? '💎 Developer API: ON' : '💎 Developer API: OFF',
+        callback_data: 'admin:devapi',
+      },
       {
         text: stats.logChannelId ? '📝 Log Channel: ON' : '📝 Log Channel: OFF',
         callback_data: 'admin:logchannel',
       },
-      { text: '📢 Broadcast', callback_data: 'admin:broadcast' },
+    ],
+    [
+      { text: '🗂 Set DB Channel', callback_data: 'admin:setdb' },
+      { text: '📡 Set Source', callback_data: 'admin:setsource' },
     ],
     [
       {
@@ -712,21 +1257,22 @@ async function sendAdminPanel(chatId: number, editMessageId?: number): Promise<v
       },
     ],
     [
+      { text: '📢 Broadcast', callback_data: 'admin:broadcast' },
+      { text: '✏️ Edit Post', callback_data: 'admin:edit' },
+    ],
+    [
       { text: '🗑 Delete Post', callback_data: 'admin:delete' },
       { text: '🔢 Delete by ID', callback_data: 'admin:delete_by_id' },
     ],
     [
-      { text: '✏️ Edit Post', callback_data: 'admin:edit' },
       { text: '🔄 Re-parse Titles', callback_data: 'admin:reparse' },
+      { text: '🧹 Clear Index', callback_data: 'admin:clear' },
     ],
     [
       { text: '🚫 Ban User', callback_data: 'admin:ban' },
       { text: '✅ Unban User', callback_data: 'admin:unban' },
     ],
-    [
-      { text: '🧹 Clear Index', callback_data: 'admin:clear' },
-      { text: '↻ Refresh', callback_data: 'admin:panel' },
-    ],
+    [{ text: '↻ Refresh', callback_data: 'admin:panel' }],
   ];
 
   if (job?.running) {
@@ -1208,6 +1754,663 @@ async function sendAdminLogChannelMenu(
     }).catch(() => {});
   } else {
     await sendMessage(chatId, text, {
+      reply_markup: { inline_keyboard: keyboard },
+    });
+  }
+}
+
+async function verifyUserOwnsAndBotCanPostChannel(
+  chatRef: string,
+  telegramUserId: number,
+): Promise<{
+  ok: boolean;
+  chatId?: string;
+  title?: string;
+  error?: string;
+}> {
+  const cleaned = chatRef.trim();
+  if (!cleaned) {
+    return { ok: false, error: 'Send a valid channel ID (-100...), @username, or forward a channel message.' };
+  }
+
+  let chat;
+  try {
+    chat = await getChat(cleaned);
+  } catch {
+    return {
+      ok: false,
+      error:
+        'Could not access that channel. Make sure you added this bot as an Admin in the channel first.',
+    };
+  }
+
+  if (chat.type !== 'channel') {
+    return {
+      ok: false,
+      error: 'Please choose a Telegram Channel (private chats and regular groups are not supported).',
+    };
+  }
+
+  const chatId = String(chat.id);
+  const title = (chat.title || chatId).trim();
+
+  const botId = await getRuntimeBotId();
+  if (!botId) {
+    return { ok: false, error: 'Could not verify bot identity. Please try again.' };
+  }
+
+  try {
+    const botMember = await getChatMember(chatId, botId);
+    const botIsAdmin =
+      botMember.status === 'administrator' || botMember.status === 'creator';
+    if (!botIsAdmin || botMember.can_post_messages === false) {
+      return {
+        ok: false,
+        error:
+          'This bot must be an Administrator with <b>Post Messages</b> permission in that channel.',
+      };
+    }
+  } catch {
+    return {
+      ok: false,
+      error:
+        'Add this bot as an Administrator with <b>Post Messages</b> permission in that channel first.',
+    };
+  }
+
+  try {
+    const userMember = await getChatMember(chatId, telegramUserId);
+    if (userMember.status !== 'creator' && userMember.status !== 'administrator') {
+      return {
+        ok: false,
+        error:
+          'You must be the Owner or an Admin of that channel to set it as your delivery destination.',
+      };
+    }
+  } catch {
+    return {
+      ok: false,
+      error:
+        'Could not verify your admin status in that channel. Only channel Owners/Admins can connect a channel.',
+    };
+  }
+
+  return { ok: true, chatId, title };
+}
+
+async function sendUserDeliveryChannelsMenu(
+  chatId: number,
+  userId: number,
+  editMessageId?: number,
+): Promise<void> {
+  const [settings, categories] = await Promise.all([
+    getUserDeliveryChannelSettings(userId),
+    listCategories(),
+  ]);
+
+  const hasAnyChannel = settings.channels.length > 0;
+  const statusBadge = !hasAnyChannel
+    ? '⚪ <b>Mode:</b> <code>Direct Chat (DM)</code>'
+    : settings.enabled
+      ? '🟢 <b>Mode:</b> <code>Posting to Your Channels</code>'
+      : '⏸ <b>Mode:</b> <code>Paused (Delivering to DM)</code>';
+
+  const defaultLine = settings.defaultChannel
+    ? `<b>${escapeHtml(settings.defaultChannel.channelTitle)}</b> (<code>${escapeHtml(settings.defaultChannel.channelChatId)}</code>)`
+    : '<i>Not set (uses DM)</i>';
+
+  const lines: string[] = [
+    '<b>📢 My Delivery Channels</b>',
+    '<i>Route requested posts (including converted FileNext links) directly into your own Telegram channels — globally or separately per category.</i>',
+    '',
+    statusBadge,
+    `📌 <b>Default Channel:</b> ${defaultLine}`,
+  ];
+
+  if (categories.length > 0) {
+    lines.push('', '<b>📂 Category Channels:</b>');
+    for (const cat of categories) {
+      const mapped = settings.byCategoryId.get(cat.id);
+      if (mapped) {
+        lines.push(
+          `• <b>${escapeHtml(cat.name)}</b> → <b>${escapeHtml(mapped.channelTitle)}</b>`,
+        );
+      } else if (settings.defaultChannel) {
+        lines.push(`• <b>${escapeHtml(cat.name)}</b> → <i>Uses Default Channel</i>`);
+      } else {
+        lines.push(`• <b>${escapeHtml(cat.name)}</b> → <i>DM</i>`);
+      }
+    }
+  }
+
+  lines.push(
+    '',
+    '<i>💡 Channel posts stay permanently (auto-delete only applies to DM deliveries). Tap a button below to connect or change a channel:</i>',
+  );
+
+  const buttons: TelegramInlineKeyboardButton[][] = [];
+
+  if (settings.defaultChannel) {
+    buttons.push([
+      { text: '📌 Change Default Channel', callback_data: 'uch:set:0' },
+      { text: '🗑 Clear Default', callback_data: 'uch:clear:0' },
+    ]);
+  } else {
+    buttons.push([{ text: '📌 Set Default Channel', callback_data: 'uch:set:0' }]);
+  }
+
+  for (const cat of categories) {
+    const mapped = settings.byCategoryId.get(cat.id);
+    const label = mapped
+      ? `📂 ${cat.name} → ${mapped.channelTitle.slice(0, 20)}`
+      : `📂 ${cat.name} (Set Channel)`;
+    buttons.push([{ text: label.slice(0, 60), callback_data: `uch:cat:${cat.id}` }]);
+  }
+
+  if (hasAnyChannel) {
+    buttons.push([
+      {
+        text: settings.enabled
+          ? '⏸ Pause Channel Posting'
+          : '▶️ Resume Channel Posting',
+        callback_data: 'uch:toggle',
+      },
+      { text: '🗑 Clear All', callback_data: 'uch:clearall' },
+    ]);
+  }
+
+  const kb = { inline_keyboard: buttons };
+  if (editMessageId) {
+    await editMessageText(chatId, editMessageId, lines.join('\n'), { reply_markup: kb }).catch(
+      async () => {
+        await sendMessage(chatId, lines.join('\n'), { reply_markup: kb });
+      },
+    );
+  } else {
+    await sendMessage(chatId, lines.join('\n'), { reply_markup: kb });
+  }
+}
+
+async function sendUserSetChannelPrompt(
+  chatId: number,
+  userId: number,
+  categoryId: number | null,
+  categoryName: string,
+  editMessageId?: number,
+): Promise<void> {
+  const settings = await getUserDeliveryChannelSettings(userId);
+  const existing =
+    categoryId === null ? settings.defaultChannel : settings.byCategoryId.get(categoryId) || null;
+
+  pendingUserChannelInput.set(userId, { categoryId, categoryName });
+
+  const scopeTitle =
+    categoryId === null ? 'Default Delivery Channel' : `Category "${categoryName}" Channel`;
+
+  const lines = [
+    `<b>📢 Set ${escapeHtml(scopeTitle)}</b>`,
+    '',
+    existing
+      ? `Current: <b>${escapeHtml(existing.channelTitle)}</b> (<code>${escapeHtml(existing.channelChatId)}</code>)\n`
+      : '',
+    '<b>How to connect:</b>',
+    '1. Add this bot as an <b>Admin</b> in your channel (with <b>Post Messages</b> permission).',
+    '2. <b>Forward any message</b> from that channel here, OR send its Channel ID (<code>-100...</code>) or <code>@channelusername</code>.',
+    '',
+    '<i>Only channel Owners/Admins can connect a channel.</i>',
+  ].filter(Boolean);
+
+  const buttons: TelegramInlineKeyboardButton[][] = [];
+  if (existing) {
+    buttons.push([
+      {
+        text: '🗑 Remove This Channel',
+        callback_data: `uch:clear:${categoryId === null ? 0 : categoryId}`,
+      },
+    ]);
+  }
+  buttons.push([{ text: '← Back to Channels', callback_data: 'uch:cancel' }]);
+
+  const kb = { inline_keyboard: buttons };
+  if (editMessageId) {
+    await editMessageText(chatId, editMessageId, lines.join('\n'), { reply_markup: kb }).catch(
+      async () => {
+        await sendMessage(chatId, lines.join('\n'), { reply_markup: kb });
+      },
+    );
+  } else {
+    await sendMessage(chatId, lines.join('\n'), { reply_markup: kb });
+  }
+}
+
+async function handleUserChannelInputMessage(
+  msg: TelegramMessage,
+  userId: number,
+  pending: { categoryId: number | null; categoryName: string },
+): Promise<boolean> {
+  const text = (msg.text || '').trim();
+  if (text.startsWith('/cancel')) {
+    pendingUserChannelInput.delete(userId);
+    await sendUserDeliveryChannelsMenu(msg.chat.id, userId);
+    return true;
+  }
+  if (text.startsWith('/')) {
+    // Allow other commands to break out of pending prompt cleanly
+    pendingUserChannelInput.delete(userId);
+    return false;
+  }
+
+  let targetRef: string | null = null;
+  const forwarded = extractForwardedChannelInfo(msg);
+  if (forwarded) {
+    targetRef = forwarded.chatId;
+  } else if (/^-100\d{5,}$/.test(text) || /^@[A-Za-z0-9_]{4,}$/.test(text)) {
+    targetRef = text;
+  }
+
+  if (!targetRef) {
+    await sendMessage(
+      msg.chat.id,
+      '⚠️ Please <b>forward any post</b> from your channel, or send a valid Channel ID (<code>-100...</code>) or <code>@username</code>.\n\nSend /cancel to go back.',
+      {
+        reply_markup: {
+          inline_keyboard: [[{ text: '✖ Cancel', callback_data: 'uch:cancel' }]],
+        },
+      },
+    );
+    return true;
+  }
+
+  const check = await verifyUserOwnsAndBotCanPostChannel(targetRef, userId);
+  if (!check.ok || !check.chatId || !check.title) {
+    await sendMessage(
+      msg.chat.id,
+      `❌ ${check.error || 'Channel verification failed.'}\n\nFix permissions and forward/send again, or tap Cancel:`,
+      {
+        reply_markup: {
+          inline_keyboard: [[{ text: '✖ Cancel', callback_data: 'uch:cancel' }]],
+        },
+      },
+    );
+    return true;
+  }
+
+  if (pending.categoryId !== null) {
+    const cat = await getCategoryById(pending.categoryId);
+    if (!cat) {
+      pendingUserChannelInput.delete(userId);
+      await sendMessage(msg.chat.id, 'That category no longer exists.');
+      await sendUserDeliveryChannelsMenu(msg.chat.id, userId);
+      return true;
+    }
+  }
+
+  await setUserDeliveryChannel({
+    telegramUserId: userId,
+    categoryId: pending.categoryId,
+    channelChatId: check.chatId,
+    channelTitle: check.title,
+  });
+  pendingUserChannelInput.delete(userId);
+
+  const scopeLabel =
+    pending.categoryId === null
+      ? 'Default Delivery Channel'
+      : `Category "${pending.categoryName}"`;
+  await sendMessage(
+    msg.chat.id,
+    `✅ <b>${escapeHtml(scopeLabel)}</b> set to <b>${escapeHtml(check.title)}</b> (<code>${escapeHtml(check.chatId)}</code>).`,
+  );
+  await sendUserDeliveryChannelsMenu(msg.chat.id, userId);
+  return true;
+}
+
+async function sendUserApiKeyMenu(
+  chatId: number,
+  userId: number,
+  editMessageId?: number,
+): Promise<void> {
+  const [config, convertedCount, devKey] = await Promise.all([
+    getUserFilenextConfig(userId),
+    getUserConversionCount(userId),
+    getConfiguredDeveloperApiKey(),
+  ]);
+
+  const connected = Boolean(config?.apiKey);
+  const autoConvertOn = config?.convertEnabled !== false;
+
+  const lines = [
+    '<b>🔑 Your FileNext API Key</b>',
+    '',
+    connected
+      ? `Status: <b>Connected</b> (${autoConvertOn ? 'Auto-Convert ON' : 'Auto-Convert Paused'})`
+      : 'Status: <b>Not connected</b>',
+  ];
+
+  if (connected && config) {
+    lines.push(`API Key: <code>${escapeHtml(maskFilenextApiKey(config.apiKey))}</code>`);
+    if (config.keyLabel) {
+      lines.push(`Key Label: <code>${escapeHtml(config.keyLabel)}</code>`);
+    }
+    if (config.userId) {
+      lines.push(`Account ID: <code>${escapeHtml(config.userId)}</code>`);
+    }
+    lines.push(`Converted Links: <b>${convertedCount}</b>`);
+  }
+
+  lines.push('');
+  if (connected) {
+    lines.push(
+      'When Auto-Convert is <b>ON</b>, every catalog post you request is automatically uploaded to your own FileNext drive and delivered with <b>your own link</b>.',
+    );
+    lines.push('You can also send <code>/convert &lt;filenext_link&gt;</code> or paste a FileNext link directly.');
+  } else {
+    lines.push('Connect your own FileNext API key to convert catalog links into your own FileNext links and earn 100% on your shares:');
+    lines.push('1. Create a key at <b>filenext.in/account/api-keys</b>');
+    lines.push('2. Tap <b>🔑 Connect API Key</b> below or send <code>/key fn_live_...</code>');
+    lines.push('<i>Your key message is deleted automatically for security.</i>');
+  }
+
+  if (!devKey) {
+    lines.push('');
+    lines.push('<i>Note: Bot owner has not finished setting up their Developer API key yet.</i>');
+  }
+
+  const keyboard: TelegramInlineKeyboardButton[][] = [
+    [
+      {
+        text: connected ? '🔄 Change API Key' : '🔑 Connect API Key',
+        callback_data: 'api:connect',
+      },
+    ],
+  ];
+
+  if (connected) {
+    keyboard.push([
+      {
+        text: autoConvertOn ? '⚡ Auto-Convert: ON' : '⏸ Auto-Convert: OFF',
+        callback_data: 'api:toggle',
+      },
+      { text: '🗑 Disconnect Key', callback_data: 'api:remove' },
+    ]);
+  }
+
+  keyboard.push([{ text: '🌐 Get API Key on FileNext', url: 'https://filenext.in/account/api-keys' }]);
+
+  if (editMessageId) {
+    await editMessageText(chatId, editMessageId, lines.join('\n'), {
+      reply_markup: { inline_keyboard: keyboard },
+    }).catch(() => {});
+  } else {
+    await sendMessage(chatId, lines.join('\n'), {
+      reply_markup: { inline_keyboard: keyboard },
+    });
+  }
+}
+
+async function handleUserSetApiKey(
+  chatId: number,
+  userId: number,
+  rawKey: string,
+  sourceMessageId?: number,
+): Promise<void> {
+  // Delete the user's message immediately so their secret key isn't left in chat history
+  if (sourceMessageId) {
+    await deleteMessage(chatId, sourceMessageId).catch(() => {});
+  }
+
+  const cleanKey = rawKey.trim();
+  if (!isValidFilenextApiKey(cleanKey)) {
+    await sendMessage(
+      chatId,
+      '⚠️ Invalid FileNext API key format.\n\nKeys start with <code>fn_live_</code>. Create one at <b>filenext.in/account/api-keys</b> and send:\n<code>/key fn_live_YOUR_KEY</code>',
+      {
+        reply_markup: {
+          inline_keyboard: [[{ text: '🔑 My FileNext API', callback_data: 'api:menu' }]],
+        },
+      },
+    );
+    return;
+  }
+
+  const checking = await sendMessage(chatId, '⏳ Verifying your FileNext API key…');
+  const check = await verifyFilenextUserKey(cleanKey);
+
+  if (!check.ok) {
+    await editMessageText(
+      chatId,
+      checking.message_id,
+      `⚠️ <b>Could not verify API key</b>\n${escapeHtml(check.error || 'Key was rejected by FileNext.')}\n\nCreate a new key at <b>filenext.in/account/api-keys</b> and try again.`,
+      {
+        reply_markup: {
+          inline_keyboard: [[{ text: '🔄 Try Again', callback_data: 'api:connect' }]],
+        },
+      },
+    ).catch(() => {});
+    return;
+  }
+
+  pendingUserKeyInput.delete(userId);
+  await saveUserFilenextApiKey(userId, {
+    apiKey: cleanKey,
+    userId: check.userId ?? null,
+    keyLabel: check.keyLabel ?? null,
+  });
+
+  await editMessageText(
+    chatId,
+    checking.message_id,
+    [
+      '✅ <b>FileNext API Key Connected!</b>',
+      '',
+      `Key: <code>${escapeHtml(maskFilenextApiKey(cleanKey))}</code>`,
+      ...(check.keyLabel ? [`Label: <code>${escapeHtml(check.keyLabel)}</code>`] : []),
+      ...(check.userId ? [`Account: <code>${escapeHtml(check.userId)}</code>`] : []),
+      '',
+      'From now on, whenever you get a video from the catalog or send <code>/convert &lt;link&gt;</code>, the bot will convert it to <b>your own FileNext link</b>!',
+    ].join('\n'),
+    {
+      reply_markup: {
+        inline_keyboard: [[{ text: '⚙️ Manage My API Key', callback_data: 'api:menu' }]],
+      },
+    },
+  ).catch(() => {});
+}
+
+async function handleDirectConvertCommand(
+  chatId: number,
+  userId: number,
+  rawUrl: string,
+): Promise<void> {
+  const parsed = parseFilenextShareUrl(rawUrl);
+  if (!parsed) {
+    await sendMessage(
+      chatId,
+      'Usage: <code>/convert https://videonext.in/s/...</code>\n\nSupports <code>videonext.in/s/...</code>, <code>filenext.in/s/...</code>, and <code>openfile.one/s/...</code> links.',
+    );
+    return;
+  }
+
+  const [userConfig, developerKey, matchingPost] = await Promise.all([
+    getUserFilenextConfig(userId),
+    getConfiguredDeveloperApiKey(),
+    findPostByShareToken(parsed.token),
+  ]);
+
+  if (!userConfig?.apiKey) {
+    await sendMessage(
+      chatId,
+      '🔑 Connect your FileNext API key first to convert links to your own account.\n\nSend <code>/key fn_live_YOUR_KEY</code> or tap below:',
+      {
+        reply_markup: {
+          inline_keyboard: [[{ text: '🔑 Connect API Key', callback_data: 'api:menu' }]],
+        },
+      },
+    );
+    return;
+  }
+
+  if (!developerKey) {
+    await sendMessage(
+      chatId,
+      '⚠️ Link conversion is not configured yet. Ask the bot admin to add their FileNext Developer API key in <code>/admin</code>.',
+    );
+    return;
+  }
+
+  const userKeyHash = hashFilenextApiKey(userConfig.apiKey);
+  const cached = await getCachedConvertedLink(userId, parsed.token, userKeyHash);
+
+  let finalUrl = cached?.convertedUrl || null;
+  let finalName = matchingPost?.title || 'FileNext Video';
+
+  if (!finalUrl) {
+    const statusMsg = await sendMessage(chatId, '⏳ Converting link to your FileNext account…');
+    let lastPct = -1;
+
+    const res = await convertFilenextShareLink({
+      shareUrl: parsed.url,
+      userApiKey: userConfig.apiKey,
+      developerApiKey: developerKey,
+      fallbackTitle: matchingPost?.title,
+      knownFileId: matchingPost?.filenext_file_id,
+      onProgress: (pct) => {
+        if (pct >= lastPct + 15 && pct < 100) {
+          lastPct = pct;
+          void editMessageText(
+            chatId,
+            statusMsg.message_id,
+            `⏳ Converting link to your FileNext account… <b>${pct}%</b>`,
+          ).catch(() => {});
+        }
+      },
+    });
+
+    await deleteMessage(chatId, statusMsg.message_id).catch(() => {});
+
+    if (!res.ok || !res.convertedUrl) {
+      await sendMessage(
+        chatId,
+        `⚠️ <b>Conversion failed</b>\n${escapeHtml(res.error || 'Could not convert this link.')}`,
+      );
+      return;
+    }
+
+    finalUrl = res.convertedUrl;
+    if (res.name) finalName = res.name;
+    if (matchingPost && res.sourceFileId && !matchingPost.filenext_file_id) {
+      void updatePostFilenextFileId(matchingPost.id, res.sourceFileId);
+    }
+    await saveConvertedLink({
+      telegramUserId: userId,
+      postId: matchingPost?.id ?? null,
+      sourceToken: parsed.token,
+      userKeyHash,
+      convertedUrl: res.convertedUrl,
+      convertedFileId: res.fileId ?? null,
+      developerStatus: res.developerStatus ?? null,
+    });
+  }
+
+  if (matchingPost) {
+    const tokenMap = new Map([[parsed.token, finalUrl]]);
+    const updatedCaption = replaceFilenextUrlsInCaption(
+      matchingPost.caption,
+      tokenMap,
+      matchingPost.title,
+      finalUrl,
+    );
+    await sendConvertedPostMessage(chatId, matchingPost, updatedCaption, finalUrl);
+  } else {
+    await sendMessage(
+      chatId,
+      `✅ <b>Link Converted!</b>\n\n<b>${escapeHtml(finalName)}</b>\n${escapeHtml(finalUrl)}`,
+      {
+        reply_markup: {
+          inline_keyboard: [[{ text: '▶️ Open Your FileNext Link', url: finalUrl }]],
+        },
+      },
+    );
+  }
+}
+
+async function sendAdminDeveloperApiMenu(
+  chatId: number,
+  editMessageId?: number,
+): Promise<void> {
+  const [devKey, convStats] = await Promise.all([
+    getConfiguredDeveloperApiKey(),
+    getFilenextConversionStats(),
+  ]);
+
+  const lines = [
+    '<b>💎 FileNext Developer API (7% Commission)</b>',
+    '',
+    `Developer Key: <code>${escapeHtml(maskFilenextApiKey(devKey))}</code>`,
+    `Connected Users: <b>${convStats.connectedUsers}</b>`,
+    `Converted Links: <b>${convStats.totalConvertedLinks}</b> (24h: <b>${convStats.convertedToday}</b>)`,
+  ];
+
+  if (devKey) {
+    const devStats = await getFilenextDeveloperStats(devKey);
+    lines.push('');
+    if (devStats.ok) {
+      lines.push(
+        `Approval Status: <b>${
+          devStats.approved
+            ? `✅ Approved (${devStats.commissionPercent ?? 7}%)`
+            : '⏳ Pending Approval'
+        }</b>`,
+      );
+      lines.push(`Earning Files: <b>${devStats.earningFiles ?? 0}</b>`);
+      lines.push(
+        `Today: <b>${formatMicrosUsd(devStats.todayMicros)}</b> · 7 Days: <b>${formatMicrosUsd(
+          devStats.last7DaysMicros,
+        )}</b>`,
+      );
+      lines.push(`Total Earned: <b>${formatMicrosUsd(devStats.totalMicros)}</b>`);
+      if (!devStats.approved) {
+        lines.push('');
+        lines.push(
+          '<i>Message FileNext support with your account email and bot @username to activate 7% commission payouts.</i>',
+        );
+      }
+    } else {
+      lines.push(
+        `⚠️ API Status: <i>${escapeHtml(devStats.error || 'Could not fetch earnings')}</i>`,
+      );
+    }
+  } else {
+    lines.push('');
+    lines.push(
+      'Set your FileNext Developer API key so users can convert your catalog links into their own FileNext links while you earn <b>7% commission</b> on every file.',
+    );
+    lines.push('<i>Command:</i> <code>/setdevkey fn_live_YOUR_KEY</code>');
+  }
+
+  const keyboard: TelegramInlineKeyboardButton[][] = [
+    [
+      {
+        text: devKey ? '🔄 Change Developer Key' : '🔑 Set Developer Key',
+        callback_data: 'admin:setdevkey',
+      },
+    ],
+  ];
+
+  if (devKey) {
+    keyboard.push([
+      { text: '↻ Refresh Earnings', callback_data: 'admin:devapi' },
+      { text: '🗑 Remove Key', callback_data: 'admin:cleardevkey' },
+    ]);
+  }
+  keyboard.push(BACK_TO_ADMIN_ROW);
+
+  if (editMessageId) {
+    await editMessageText(chatId, editMessageId, lines.join('\n'), {
+      reply_markup: { inline_keyboard: keyboard },
+    }).catch(() => {});
+  } else {
+    await sendMessage(chatId, lines.join('\n'), {
       reply_markup: { inline_keyboard: keyboard },
     });
   }
@@ -1963,6 +3166,34 @@ async function handlePendingAdminInput(
     return true;
   }
 
+  if (action.type === 'setdevkey') {
+    await deleteMessage(msg.chat.id, msg.message_id).catch(() => {});
+    const cleanKey = text.trim();
+    if (!isValidFilenextApiKey(cleanKey)) {
+      await sendMessage(
+        msg.chat.id,
+        '⚠️ Invalid FileNext API key format. Send a key starting with <code>fn_live_</code>, or tap Cancel:',
+        { reply_markup: { inline_keyboard: [CANCEL_ACTION_ROW] } },
+      );
+      return true;
+    }
+
+    const check = await verifyFilenextUserKey(cleanKey);
+    if (!check.ok) {
+      await sendMessage(
+        msg.chat.id,
+        `⚠️ Key verification failed: ${escapeHtml(check.error || 'Rejected by FileNext.')}\n\nSend a valid <code>fn_live_...</code> key or tap Cancel:`,
+        { reply_markup: { inline_keyboard: [CANCEL_ACTION_ROW] } },
+      );
+      return true;
+    }
+
+    pendingAdminAction.delete(adminUserId);
+    await setSetting('filenext_developer_key', cleanKey);
+    await sendAdminDeveloperApiMenu(msg.chat.id);
+    return true;
+  }
+
   if (action.type === 'unban_user_id') {
     const targetId = Number.parseInt(text, 10);
     if (!Number.isInteger(targetId) || targetId <= 0) {
@@ -2003,6 +3234,13 @@ async function handlePrivateMessage(msg: TelegramMessage): Promise<void> {
   if (!admin && (await isUserBanned(from.id))) {
     await sendMessage(msg.chat.id, 'Your access to this bot has been restricted.');
     return;
+  }
+
+  // If user (including admin) is currently setting their personal delivery channel, handle it before admin forward shortcuts
+  const activeChannelPrompt = pendingUserChannelInput.get(from.id);
+  if (activeChannelPrompt) {
+    const handled = await handleUserChannelInputMessage(msg, from.id, activeChannelPrompt);
+    if (handled) return;
   }
 
   // If admin is currently answering an interactive /admin button prompt, handle it first
@@ -2118,6 +3356,22 @@ async function handlePrivateMessage(msg: TelegramMessage): Promise<void> {
   const text = (msg.text || '').trim();
   if (!text) return;
 
+  // If user is currently answering the "Connect My FileNext API Key" prompt
+  if (pendingUserKeyInput.has(from.id)) {
+    if (text.startsWith('/cancel') || text.startsWith('/start') || text.startsWith('/admin')) {
+      pendingUserKeyInput.delete(from.id);
+      if (text.startsWith('/cancel')) {
+        await sendMessage(msg.chat.id, 'Cancelled.');
+        return;
+      }
+    } else if (!text.startsWith('/')) {
+      await handleUserSetApiKey(msg.chat.id, from.id, text, msg.message_id);
+      return;
+    } else {
+      pendingUserKeyInput.delete(from.id);
+    }
+  }
+
   // Handle /start and deep links (/start post_12, /start batch_abc123)
   if (text.startsWith('/start')) {
     const payload = text.split(/\s+/)[1]?.trim();
@@ -2172,11 +3426,53 @@ async function handlePrivateMessage(msg: TelegramMessage): Promise<void> {
       return;
     }
 
+    await sendWelcomeMessage(msg.chat.id, from.id, from.first_name);
+    return;
+  }
+
+  if (text === '/api' || text.startsWith('/api@')) {
+    await sendUserApiKeyMenu(msg.chat.id, from.id);
+    return;
+  }
+
+  if (
+    text === '/channels' ||
+    text.startsWith('/channels@') ||
+    text === '/channel' ||
+    text.startsWith('/channel@')
+  ) {
+    pendingUserChannelInput.delete(from.id);
+    await sendUserDeliveryChannelsMenu(msg.chat.id, from.id);
+    return;
+  }
+
+  if (text.startsWith('/key')) {
+    const keyArg = text.replace(/^\/key(@\w+)?\s*/i, '').trim();
+    if (!keyArg) {
+      await sendUserApiKeyMenu(msg.chat.id, from.id);
+      return;
+    }
+    await handleUserSetApiKey(msg.chat.id, from.id, keyArg, msg.message_id);
+    return;
+  }
+
+  if (text === '/remkey' || text.startsWith('/remkey@')) {
+    await removeUserFilenextApiKey(from.id);
     await sendMessage(
       msg.chat.id,
-      'Send any keyword to search posts, or open the catalog Mini App below.',
-      { reply_markup: buildMiniAppMarkup() },
+      '🗑 Your FileNext API key has been disconnected. Catalog posts will now be delivered normally.',
     );
+    return;
+  }
+
+  if (text.startsWith('/convert')) {
+    const urlArg = text.replace(/^\/convert(@\w+)?\s*/i, '').trim();
+    const missingFsub = await getMissingForceSubChannels(from.id);
+    if (missingFsub.length > 0) {
+      await sendForceSubPrompt(msg.chat.id, missingFsub, 'start');
+      return;
+    }
+    await handleDirectConvertCommand(msg.chat.id, from.id, urlArg);
     return;
   }
 
@@ -2594,8 +3890,64 @@ async function handlePrivateMessage(msg: TelegramMessage): Promise<void> {
     return;
   }
 
-  // Any non-command text triggers instant catalog search!
+  if (text === '/devapi' || text.startsWith('/devapi@')) {
+    if (!admin) return;
+    await sendAdminDeveloperApiMenu(msg.chat.id);
+    return;
+  }
+
+  if (text.startsWith('/setdevkey')) {
+    if (!admin) return;
+    const keyArg = text.replace(/^\/setdevkey(@\w+)?\s*/i, '').trim();
+    if (!keyArg) {
+      pendingAdminAction.set(from.id, { type: 'setdevkey' });
+      await sendMessage(
+        msg.chat.id,
+        '<b>💎 Set FileNext Developer API Key</b>\n\nSend your FileNext API key (<code>fn_live_...</code>) now.\n<i>Your message will be deleted immediately for security.</i>',
+        { reply_markup: { inline_keyboard: [CANCEL_ACTION_ROW] } },
+      );
+      return;
+    }
+    await deleteMessage(msg.chat.id, msg.message_id).catch(() => {});
+    if (keyArg.toLowerCase() === 'off' || keyArg.toLowerCase() === 'none') {
+      await setSetting('filenext_developer_key', 'none');
+      await sendMessage(msg.chat.id, 'Developer API key removed.');
+      return;
+    }
+    if (!isValidFilenextApiKey(keyArg)) {
+      await sendMessage(
+        msg.chat.id,
+        '⚠️ Invalid key format. Usage: <code>/setdevkey fn_live_YOUR_KEY</code> or <code>/setdevkey off</code>.',
+      );
+      return;
+    }
+    const check = await verifyFilenextUserKey(keyArg);
+    if (!check.ok) {
+      await sendMessage(
+        msg.chat.id,
+        `⚠️ Key verification failed: ${escapeHtml(check.error || 'Rejected by FileNext.')}`,
+      );
+      return;
+    }
+    await setSetting('filenext_developer_key', keyArg);
+    await sendAdminDeveloperApiMenu(msg.chat.id);
+    return;
+  }
+
+  // If user pastes a FileNext share link directly in chat, convert it to their own account
   if (!text.startsWith('/')) {
+    const directShare = parseFilenextShareUrl(text);
+    if (directShare) {
+      const missingFsub = await getMissingForceSubChannels(from.id);
+      if (missingFsub.length > 0) {
+        await sendForceSubPrompt(msg.chat.id, missingFsub, 'start');
+        return;
+      }
+      await handleDirectConvertCommand(msg.chat.id, from.id, directShare.url);
+      return;
+    }
+
+    // Any other non-command text triggers instant catalog search!
     await sendSearchPage(msg.chat.id, text, 1);
   }
 }
@@ -2723,11 +4075,7 @@ async function handleCallbackQuery(query: TelegramCallbackQuery): Promise<void> 
       return;
     }
 
-    await sendMessage(
-      chatId,
-      'Send any keyword to search posts, or open the catalog Mini App below.',
-      { reply_markup: buildMiniAppMarkup() },
-    );
+    await sendWelcomeMessage(chatId, userId, query.from.first_name);
     return;
   }
 
@@ -2759,6 +4107,136 @@ async function handleCallbackQuery(query: TelegramCallbackQuery): Promise<void> 
     await answerCallbackQuery(query.id).catch(() => {});
     await sendSearchPage(chatId, searchText, page, messageId);
     return;
+  }
+
+  // User FileNext API key callbacks
+  if (data.startsWith('api:')) {
+    if (data === 'api:menu') {
+      pendingUserKeyInput.delete(userId);
+      await answerCallbackQuery(query.id).catch(() => {});
+      await sendUserApiKeyMenu(chatId, userId, messageId);
+      return;
+    }
+
+    if (data === 'api:connect') {
+      pendingUserKeyInput.add(userId);
+      await answerCallbackQuery(query.id).catch(() => {});
+      const promptText = [
+        '<b>🔑 Connect Your FileNext API Key</b>',
+        '',
+        '1. Open <b>filenext.in/account/api-keys</b> and create an API key.',
+        '2. Paste your <code>fn_live_...</code> key right here in chat.',
+        '',
+        '<i>Your message will be deleted immediately after verification.</i>',
+      ].join('\n');
+      const kb = {
+        inline_keyboard: [
+          [{ text: '🌐 Open FileNext API Keys', url: 'https://filenext.in/account/api-keys' }],
+          [{ text: '← Back', callback_data: 'api:menu' }],
+        ],
+      };
+      if (messageId) {
+        await editMessageText(chatId, messageId, promptText, { reply_markup: kb }).catch(() => {});
+      } else {
+        await sendMessage(chatId, promptText, { reply_markup: kb });
+      }
+      return;
+    }
+
+    if (data === 'api:toggle') {
+      const cfg = await getUserFilenextConfig(userId);
+      if (!cfg?.apiKey) {
+        await answerCallbackQuery(query.id, 'Connect an API key first.', true).catch(() => {});
+        await sendUserApiKeyMenu(chatId, userId, messageId);
+        return;
+      }
+      const nextEnabled = !cfg.convertEnabled;
+      await setUserFilenextConvertEnabled(userId, nextEnabled);
+      await answerCallbackQuery(
+        query.id,
+        nextEnabled ? 'Auto-Convert ON' : 'Auto-Convert Paused',
+      ).catch(() => {});
+      await sendUserApiKeyMenu(chatId, userId, messageId);
+      return;
+    }
+
+    if (data === 'api:remove') {
+      pendingUserKeyInput.delete(userId);
+      await removeUserFilenextApiKey(userId);
+      await answerCallbackQuery(query.id, 'API key disconnected').catch(() => {});
+      await sendUserApiKeyMenu(chatId, userId, messageId);
+      return;
+    }
+  }
+
+  // User Personal Delivery Channel callbacks (default & per-category)
+  if (data.startsWith('uch:')) {
+    if (data === 'uch:menu' || data === 'uch:cancel') {
+      pendingUserChannelInput.delete(userId);
+      await answerCallbackQuery(
+        query.id,
+        data === 'uch:cancel' ? 'Cancelled' : undefined,
+      ).catch(() => {});
+      await sendUserDeliveryChannelsMenu(chatId, userId, messageId);
+      return;
+    }
+
+    if (data === 'uch:set:0') {
+      await answerCallbackQuery(query.id).catch(() => {});
+      await sendUserSetChannelPrompt(chatId, userId, null, 'Default', messageId);
+      return;
+    }
+
+    if (data.startsWith('uch:cat:')) {
+      const catId = Number.parseInt(data.slice('uch:cat:'.length), 10);
+      if (!Number.isInteger(catId) || catId <= 0) {
+        await answerCallbackQuery(query.id, 'Invalid category.', true).catch(() => {});
+        return;
+      }
+      const category = await getCategoryById(catId);
+      if (!category) {
+        await answerCallbackQuery(query.id, 'Category not found.', true).catch(() => {});
+        await sendUserDeliveryChannelsMenu(chatId, userId, messageId);
+        return;
+      }
+      await answerCallbackQuery(query.id).catch(() => {});
+      await sendUserSetChannelPrompt(chatId, userId, category.id, category.name, messageId);
+      return;
+    }
+
+    if (data.startsWith('uch:clear:')) {
+      const rawId = Number.parseInt(data.slice('uch:clear:'.length), 10);
+      const catId = rawId === 0 ? null : rawId;
+      if (catId !== null && (!Number.isInteger(catId) || catId <= 0)) {
+        await answerCallbackQuery(query.id, 'Invalid channel target.', true).catch(() => {});
+        return;
+      }
+      pendingUserChannelInput.delete(userId);
+      await removeUserDeliveryChannel(userId, catId);
+      await answerCallbackQuery(query.id, 'Delivery channel removed').catch(() => {});
+      await sendUserDeliveryChannelsMenu(chatId, userId, messageId);
+      return;
+    }
+
+    if (data === 'uch:toggle') {
+      const settings = await getUserDeliveryChannelSettings(userId);
+      const nextEnabled = !settings.enabled;
+      await setUserDeliveryChannelEnabled(userId, nextEnabled);
+      await answerCallbackQuery(
+        query.id,
+        nextEnabled ? 'Channel posting resumed' : 'Channel posting paused (using DM)',
+      ).catch(() => {});
+      await sendUserDeliveryChannelsMenu(chatId, userId, messageId);
+      return;
+    }
+
+    if (data === 'uch:clearall') {
+      pendingUserChannelInput.delete(userId);
+      await clearAllUserDeliveryChannels(userId);
+      await answerCallbackQuery(query.id, 'All delivery channels cleared').catch(() => {});
+      await sendUserDeliveryChannelsMenu(chatId, userId, messageId);
+      return;
+    }
   }
 
   // Admin callbacks
@@ -3514,6 +4992,47 @@ async function handleCallbackQuery(query: TelegramCallbackQuery): Promise<void> 
       await setSetting('log_channel_id', 'none');
       await answerCallbackQuery(query.id, 'Log Channel disabled').catch(() => {});
       await sendAdminLogChannelMenu(chatId, messageId);
+      return;
+    }
+
+    if (data === 'admin:devapi') {
+      pendingAdminAction.delete(userId);
+      await answerCallbackQuery(query.id).catch(() => {});
+      await sendAdminDeveloperApiMenu(chatId, messageId);
+      return;
+    }
+
+    if (data === 'admin:setdevkey') {
+      pendingAdminAction.set(userId, { type: 'setdevkey' });
+      await answerCallbackQuery(query.id).catch(() => {});
+      const promptText = [
+        '<b>💎 Set FileNext Developer API Key</b>',
+        '',
+        'Paste your own FileNext API key (<code>fn_live_...</code>) from <b>filenext.in/account/api-keys</b>.',
+        'It will be used to read your source files and attach the <code>X-FileNext-Developer</code> header so you earn <b>7% commission</b> on users’ converted files.',
+        '',
+        '<i>Your message will be deleted immediately after verification.</i>',
+      ].join('\n');
+      if (messageId) {
+        await editMessageText(chatId, messageId, promptText, {
+          reply_markup: {
+            inline_keyboard: [[{ text: '← Developer API', callback_data: 'admin:devapi' }]],
+          },
+        }).catch(() => {});
+      } else {
+        await sendMessage(chatId, promptText, {
+          reply_markup: {
+            inline_keyboard: [[{ text: '← Developer API', callback_data: 'admin:devapi' }]],
+          },
+        });
+      }
+      return;
+    }
+
+    if (data === 'admin:cleardevkey') {
+      await setSetting('filenext_developer_key', 'none');
+      await answerCallbackQuery(query.id, 'Developer API key removed').catch(() => {});
+      await sendAdminDeveloperApiMenu(chatId, messageId);
       return;
     }
 

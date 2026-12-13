@@ -136,6 +136,9 @@ export async function ensureSchema(): Promise<void> {
         ALTER TABLE posts
           ADD COLUMN IF NOT EXISTS category_id INTEGER REFERENCES categories(id) ON DELETE SET NULL;
 
+        ALTER TABLE posts
+          ADD COLUMN IF NOT EXISTS filenext_file_id TEXT;
+
         CREATE INDEX IF NOT EXISTS idx_posts_title_lower ON posts (LOWER(title));
         CREATE INDEX IF NOT EXISTS idx_posts_created_at ON posts (created_at DESC, id DESC);
         CREATE INDEX IF NOT EXISTS idx_posts_category_id ON posts (category_id);
@@ -146,9 +149,28 @@ export async function ensureSchema(): Promise<void> {
           username TEXT,
           first_name TEXT,
           is_banned BOOLEAN NOT NULL DEFAULT FALSE,
+          filenext_api_key TEXT,
+          filenext_user_id TEXT,
+          filenext_key_label TEXT,
+          filenext_convert_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+          filenext_connected_at TIMESTAMPTZ,
+          delivery_to_channel_enabled BOOLEAN NOT NULL DEFAULT TRUE,
           first_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
           last_active_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         );
+
+        ALTER TABLE bot_users
+          ADD COLUMN IF NOT EXISTS filenext_api_key TEXT;
+        ALTER TABLE bot_users
+          ADD COLUMN IF NOT EXISTS filenext_user_id TEXT;
+        ALTER TABLE bot_users
+          ADD COLUMN IF NOT EXISTS filenext_key_label TEXT;
+        ALTER TABLE bot_users
+          ADD COLUMN IF NOT EXISTS filenext_convert_enabled BOOLEAN NOT NULL DEFAULT TRUE;
+        ALTER TABLE bot_users
+          ADD COLUMN IF NOT EXISTS filenext_connected_at TIMESTAMPTZ;
+        ALTER TABLE bot_users
+          ADD COLUMN IF NOT EXISTS delivery_to_channel_enabled BOOLEAN NOT NULL DEFAULT TRUE;
 
         CREATE TABLE IF NOT EXISTS deliveries (
           id SERIAL PRIMARY KEY,
@@ -191,6 +213,42 @@ export async function ensureSchema(): Promise<void> {
           invite_link TEXT,
           created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         );
+
+        CREATE TABLE IF NOT EXISTS converted_links (
+          id SERIAL PRIMARY KEY,
+          telegram_user_id BIGINT NOT NULL,
+          post_id INTEGER REFERENCES posts(id) ON DELETE CASCADE,
+          source_token TEXT NOT NULL,
+          user_key_hash TEXT NOT NULL,
+          converted_url TEXT NOT NULL,
+          converted_file_id TEXT,
+          developer_status TEXT,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          UNIQUE (telegram_user_id, source_token, user_key_hash)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_converted_links_user ON converted_links (telegram_user_id, created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS user_delivery_channels (
+          id SERIAL PRIMARY KEY,
+          telegram_user_id BIGINT NOT NULL,
+          category_id INTEGER REFERENCES categories(id) ON DELETE CASCADE,
+          channel_chat_id BIGINT NOT NULL,
+          channel_title TEXT NOT NULL DEFAULT 'My Channel',
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_user_delivery_channels_default
+          ON user_delivery_channels (telegram_user_id)
+          WHERE category_id IS NULL;
+
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_user_delivery_channels_category
+          ON user_delivery_channels (telegram_user_id, category_id)
+          WHERE category_id IS NOT NULL;
+
+        CREATE INDEX IF NOT EXISTS idx_user_delivery_channels_user
+          ON user_delivery_channels (telegram_user_id);
       `);
     })().catch((err) => {
       schemaReadyPromise = null;
@@ -336,7 +394,7 @@ export async function getPostById(id: number): Promise<DbPostRecord | null> {
     await ensureSchema();
     const res = await pool.query<DbPostRecord>(
       `SELECT id, title, caption, thumbnail_file_id, thumbnail_url, video_link,
-              source_chat_id::text, source_message_id::int, db_chat_id::text,
+              filenext_file_id, category_id, source_chat_id::text, source_message_id::int, db_chat_id::text,
               db_message_id::int, deliver_count, created_at
        FROM posts
        WHERE id = $1`,
@@ -365,7 +423,7 @@ export async function getPostsByIds(ids: number[]): Promise<DbPostRecord[]> {
     await ensureSchema();
     const res = await pool.query<DbPostRecord>(
       `SELECT id, title, caption, thumbnail_file_id, thumbnail_url, video_link,
-              source_chat_id::text, source_message_id::int, db_chat_id::text,
+              filenext_file_id, category_id, source_chat_id::text, source_message_id::int, db_chat_id::text,
               db_message_id::int, deliver_count, created_at
        FROM posts
        WHERE id = ANY($1::int[])`,
@@ -849,6 +907,22 @@ export async function getConfiguredLogChannelId(): Promise<string | null> {
   return /^-?\d+$/.test(envId) ? envId : null;
 }
 
+export async function getConfiguredDeveloperApiKey(): Promise<string | null> {
+  const saved = await getSetting('filenext_developer_key');
+  if (saved !== null) {
+    const clean = saved.trim();
+    if (!clean || clean.toLowerCase() === 'none' || clean.toLowerCase() === 'off') {
+      return null;
+    }
+    return clean;
+  }
+  const envKey = (process.env.FILENEXT_DEVELOPER_KEY || 'none').trim();
+  if (!envKey || envKey.toLowerCase() === 'none' || envKey.toLowerCase() === 'off') {
+    return null;
+  }
+  return envKey;
+}
+
 export async function isAutoIndexEnabled(): Promise<boolean> {
   const saved = await getSetting('auto_index');
   if (saved === null) return true;
@@ -947,10 +1021,11 @@ export async function popDueScheduledDeletes(
 }
 
 export async function getStats(): Promise<BotStats> {
-  const [dbChannelId, sourceChannelId, logChannelId, autoIndex] = await Promise.all([
+  const [dbChannelId, sourceChannelId, logChannelId, developerKey, autoIndex] = await Promise.all([
     getConfiguredDbChannelId(),
     getConfiguredSourceChannelId(),
     getConfiguredLogChannelId(),
+    getConfiguredDeveloperApiKey(),
     isAutoIndexEnabled(),
   ]);
 
@@ -969,13 +1044,25 @@ export async function getStats(): Promise<BotStats> {
       dbChannelId,
       sourceChannelId,
       logChannelId,
+      developerKeyConfigured: Boolean(developerKey),
+      connectedApiUsers: 0,
+      convertedLinksCount: 0,
       autoIndex,
       topPosts,
     };
   }
 
   await ensureSchema();
-  const [postsRes, usersRes, bannedRes, delivRes, todayRes, topRes] = await Promise.all([
+  const [
+    postsRes,
+    usersRes,
+    bannedRes,
+    delivRes,
+    todayRes,
+    topRes,
+    connectedUsersRes,
+    convertedRes,
+  ] = await Promise.all([
     pool.query<{ count: string }>('SELECT COUNT(*)::text AS count FROM posts'),
     pool.query<{ count: string }>('SELECT COUNT(*)::text AS count FROM bot_users'),
     pool.query<{ count: string }>(
@@ -988,6 +1075,10 @@ export async function getStats(): Promise<BotStats> {
     pool.query<{ id: number; title: string; deliver_count: number }>(
       'SELECT id, title, deliver_count FROM posts ORDER BY deliver_count DESC, id DESC LIMIT 5',
     ),
+    pool.query<{ count: string }>(
+      `SELECT COUNT(*)::text AS count FROM bot_users WHERE filenext_api_key IS NOT NULL AND filenext_api_key <> ''`,
+    ),
+    pool.query<{ count: string }>('SELECT COUNT(*)::text AS count FROM converted_links'),
   ]);
 
   return {
@@ -999,6 +1090,9 @@ export async function getStats(): Promise<BotStats> {
     dbChannelId,
     sourceChannelId,
     logChannelId,
+    developerKeyConfigured: Boolean(developerKey),
+    connectedApiUsers: Number.parseInt(connectedUsersRes.rows[0]?.count || '0', 10),
+    convertedLinksCount: Number.parseInt(convertedRes.rows[0]?.count || '0', 10),
     autoIndex,
     topPosts: topRes.rows.map((r) => ({
       id: r.id,
@@ -1437,4 +1531,573 @@ export async function deleteForceSubChannelByChatId(chatId: string): Promise<boo
   await ensureSchema();
   const res = await pool.query('DELETE FROM force_sub_channels WHERE chat_id = $1', [cleanId]);
   return (res.rowCount || 0) > 0;
+}
+
+export interface UserFilenextConfig {
+  apiKey: string | null;
+  userId: string | null;
+  keyLabel: string | null;
+  convertEnabled: boolean;
+  connectedAt: string | null;
+}
+
+const previewUserFilenextConfigs = new Map<number, UserFilenextConfig>();
+const previewConvertedLinks = new Map<
+  string,
+  { convertedUrl: string; convertedFileId: string | null; developerStatus: string | null }
+>();
+
+export async function getUserFilenextConfig(
+  telegramId: number,
+): Promise<UserFilenextConfig | null> {
+  const pool = getPool();
+  if (!pool) {
+    return previewUserFilenextConfigs.get(telegramId) || null;
+  }
+  try {
+    await ensureSchema();
+    const res = await pool.query<{
+      filenext_api_key: string | null;
+      filenext_user_id: string | null;
+      filenext_key_label: string | null;
+      filenext_convert_enabled: boolean;
+      filenext_connected_at: string | null;
+    }>(
+      `SELECT filenext_api_key, filenext_user_id, filenext_key_label,
+              filenext_convert_enabled, filenext_connected_at
+       FROM bot_users
+       WHERE telegram_id = $1
+       LIMIT 1`,
+      [telegramId],
+    );
+    const row = res.rows[0];
+    if (!row) return null;
+    return {
+      apiKey: row.filenext_api_key || null,
+      userId: row.filenext_user_id || null,
+      keyLabel: row.filenext_key_label || null,
+      convertEnabled: row.filenext_convert_enabled !== false,
+      connectedAt: row.filenext_connected_at || null,
+    };
+  } catch (err) {
+    console.error('Database getUserFilenextConfig failed:', err);
+    return null;
+  }
+}
+
+export async function saveUserFilenextApiKey(
+  telegramId: number,
+  input: {
+    apiKey: string;
+    userId?: string | null;
+    keyLabel?: string | null;
+  },
+): Promise<void> {
+  const pool = getPool();
+  if (!pool) {
+    previewUserFilenextConfigs.set(telegramId, {
+      apiKey: input.apiKey.trim(),
+      userId: input.userId || null,
+      keyLabel: input.keyLabel || null,
+      convertEnabled: true,
+      connectedAt: new Date().toISOString(),
+    });
+    return;
+  }
+  await ensureSchema();
+  await pool.query(
+    `INSERT INTO bot_users (
+       telegram_id, filenext_api_key, filenext_user_id, filenext_key_label,
+       filenext_convert_enabled, filenext_connected_at, last_active_at
+     )
+     VALUES ($1, $2, $3, $4, TRUE, NOW(), NOW())
+     ON CONFLICT (telegram_id) DO UPDATE SET
+       filenext_api_key = EXCLUDED.filenext_api_key,
+       filenext_user_id = EXCLUDED.filenext_user_id,
+       filenext_key_label = EXCLUDED.filenext_key_label,
+       filenext_convert_enabled = TRUE,
+       filenext_connected_at = NOW(),
+       last_active_at = NOW()`,
+    [telegramId, input.apiKey.trim(), input.userId || null, input.keyLabel || null],
+  );
+}
+
+export async function setUserFilenextConvertEnabled(
+  telegramId: number,
+  enabled: boolean,
+): Promise<void> {
+  const pool = getPool();
+  if (!pool) {
+    const existing = previewUserFilenextConfigs.get(telegramId);
+    if (existing) {
+      existing.convertEnabled = enabled;
+    }
+    return;
+  }
+  await ensureSchema();
+  await pool.query(
+    `UPDATE bot_users SET filenext_convert_enabled = $2 WHERE telegram_id = $1`,
+    [telegramId, enabled],
+  );
+}
+
+export async function removeUserFilenextApiKey(telegramId: number): Promise<void> {
+  const pool = getPool();
+  if (!pool) {
+    previewUserFilenextConfigs.delete(telegramId);
+    return;
+  }
+  await ensureSchema();
+  await pool.query(
+    `UPDATE bot_users
+     SET filenext_api_key = NULL,
+         filenext_user_id = NULL,
+         filenext_key_label = NULL,
+         filenext_connected_at = NULL
+     WHERE telegram_id = $1`,
+    [telegramId],
+  );
+}
+
+export async function getCachedConvertedLink(
+  telegramUserId: number,
+  sourceToken: string,
+  userKeyHash: string,
+): Promise<{
+  convertedUrl: string;
+  convertedFileId: string | null;
+  developerStatus: string | null;
+} | null> {
+  const pool = getPool();
+  if (!pool) {
+    return previewConvertedLinks.get(`${telegramUserId}:${sourceToken}:${userKeyHash}`) || null;
+  }
+  try {
+    await ensureSchema();
+    const res = await pool.query<{
+      converted_url: string;
+      converted_file_id: string | null;
+      developer_status: string | null;
+    }>(
+      `SELECT converted_url, converted_file_id, developer_status
+       FROM converted_links
+       WHERE telegram_user_id = $1
+         AND source_token = $2
+         AND user_key_hash = $3
+       LIMIT 1`,
+      [telegramUserId, sourceToken, userKeyHash],
+    );
+    const row = res.rows[0];
+    if (!row) return null;
+    return {
+      convertedUrl: row.converted_url,
+      convertedFileId: row.converted_file_id,
+      developerStatus: row.developer_status,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function saveConvertedLink(input: {
+  telegramUserId: number;
+  postId?: number | null;
+  sourceToken: string;
+  userKeyHash: string;
+  convertedUrl: string;
+  convertedFileId?: string | null;
+  developerStatus?: string | null;
+}): Promise<void> {
+  const pool = getPool();
+  if (!pool) {
+    previewConvertedLinks.set(
+      `${input.telegramUserId}:${input.sourceToken}:${input.userKeyHash}`,
+      {
+        convertedUrl: input.convertedUrl,
+        convertedFileId: input.convertedFileId || null,
+        developerStatus: input.developerStatus || null,
+      },
+    );
+    return;
+  }
+  try {
+    await ensureSchema();
+    await pool.query(
+      `INSERT INTO converted_links (
+         telegram_user_id, post_id, source_token, user_key_hash,
+         converted_url, converted_file_id, developer_status
+       )
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
+       ON CONFLICT (telegram_user_id, source_token, user_key_hash) DO UPDATE SET
+         post_id = COALESCE(EXCLUDED.post_id, converted_links.post_id),
+         converted_url = EXCLUDED.converted_url,
+         converted_file_id = EXCLUDED.converted_file_id,
+         developer_status = EXCLUDED.developer_status`,
+      [
+        input.telegramUserId,
+        input.postId ?? null,
+        input.sourceToken,
+        input.userKeyHash,
+        input.convertedUrl,
+        input.convertedFileId ?? null,
+        input.developerStatus ?? null,
+      ],
+    );
+  } catch (err) {
+    console.error('Database saveConvertedLink failed:', err);
+  }
+}
+
+export async function updatePostFilenextFileId(
+  postId: number,
+  fileId: string,
+): Promise<void> {
+  if (!Number.isInteger(postId) || postId <= 0 || !fileId.trim()) return;
+  const pool = getPool();
+  if (!pool) {
+    const found = previewPosts.find((p) => p.id === postId);
+    if (found) found.filenext_file_id = fileId.trim();
+    return;
+  }
+  try {
+    await ensureSchema();
+    await pool.query('UPDATE posts SET filenext_file_id = $1 WHERE id = $2', [
+      fileId.trim(),
+      postId,
+    ]);
+  } catch {
+    // Non-critical cache write
+  }
+}
+
+export async function findPostByShareToken(token: string): Promise<DbPostRecord | null> {
+  const clean = token.trim();
+  if (!/^[A-Za-z0-9_-]{3,128}$/.test(clean)) return null;
+  const pattern = `%/s/${clean}%`;
+  const pool = getPool();
+  if (!pool) {
+    return (
+      previewPosts.find(
+        (p) =>
+          p.video_link?.includes(`/s/${clean}`) || p.caption?.includes(`/s/${clean}`),
+      ) || null
+    );
+  }
+  try {
+    await ensureSchema();
+    const res = await pool.query<DbPostRecord>(
+      `SELECT id, title, caption, thumbnail_file_id, thumbnail_url, video_link,
+              filenext_file_id, category_id, source_chat_id::text, source_message_id::int, db_chat_id::text,
+              db_message_id::int, deliver_count, created_at
+       FROM posts
+       WHERE video_link LIKE $1 OR caption LIKE $1
+       ORDER BY id DESC
+       LIMIT 1`,
+      [pattern],
+    );
+    return res.rows[0] || null;
+  } catch {
+    return null;
+  }
+}
+
+export async function getUserConversionCount(telegramUserId: number): Promise<number> {
+  const pool = getPool();
+  if (!pool) return 0;
+  try {
+    await ensureSchema();
+    const res = await pool.query<{ count: string }>(
+      'SELECT COUNT(*)::text AS count FROM converted_links WHERE telegram_user_id = $1',
+      [telegramUserId],
+    );
+    return Number.parseInt(res.rows[0]?.count || '0', 10);
+  } catch {
+    return 0;
+  }
+}
+
+export async function getFilenextConversionStats(): Promise<{
+  connectedUsers: number;
+  totalConvertedLinks: number;
+  convertedToday: number;
+}> {
+  const pool = getPool();
+  if (!pool) {
+    return {
+      connectedUsers: previewUserFilenextConfigs.size,
+      totalConvertedLinks: previewConvertedLinks.size,
+      convertedToday: 0,
+    };
+  }
+  try {
+    await ensureSchema();
+    const [usersRes, totalRes, todayRes] = await Promise.all([
+      pool.query<{ count: string }>(
+        `SELECT COUNT(*)::text AS count FROM bot_users WHERE filenext_api_key IS NOT NULL AND filenext_api_key <> ''`,
+      ),
+      pool.query<{ count: string }>('SELECT COUNT(*)::text AS count FROM converted_links'),
+      pool.query<{ count: string }>(
+        `SELECT COUNT(*)::text AS count FROM converted_links WHERE created_at >= NOW() - INTERVAL '24 hours'`,
+      ),
+    ]);
+    return {
+      connectedUsers: Number.parseInt(usersRes.rows[0]?.count || '0', 10),
+      totalConvertedLinks: Number.parseInt(totalRes.rows[0]?.count || '0', 10),
+      convertedToday: Number.parseInt(todayRes.rows[0]?.count || '0', 10),
+    };
+  } catch {
+    return { connectedUsers: 0, totalConvertedLinks: 0, convertedToday: 0 };
+  }
+}
+
+// ============================================================================
+// User Personal Delivery Channels (Default & Per-Category)
+// ============================================================================
+
+export interface UserDeliveryChannelRecord {
+  id: number;
+  telegramUserId: number;
+  categoryId: number | null;
+  channelChatId: string;
+  channelTitle: string;
+  updatedAt: string;
+}
+
+export interface UserDeliveryChannelSettings {
+  enabled: boolean;
+  defaultChannel: UserDeliveryChannelRecord | null;
+  byCategoryId: Map<number, UserDeliveryChannelRecord>;
+  channels: UserDeliveryChannelRecord[];
+}
+
+const previewUserDeliveryChannels = new Map<string, UserDeliveryChannelRecord>();
+const previewUserDeliveryEnabled = new Map<number, boolean>();
+let previewUserDeliveryChannelSeq = 1;
+
+function previewDeliveryChannelKey(telegramUserId: number, categoryId: number | null): string {
+  return `${telegramUserId}:${categoryId === null ? 'default' : categoryId}`;
+}
+
+export async function getUserDeliveryChannelSettings(
+  telegramUserId: number,
+): Promise<UserDeliveryChannelSettings> {
+  const pool = getPool();
+  if (!pool) {
+    const enabled = previewUserDeliveryEnabled.get(telegramUserId) ?? true;
+    const channels: UserDeliveryChannelRecord[] = [];
+    let defaultChannel: UserDeliveryChannelRecord | null = null;
+    const byCategoryId = new Map<number, UserDeliveryChannelRecord>();
+
+    for (const item of previewUserDeliveryChannels.values()) {
+      if (item.telegramUserId !== telegramUserId) continue;
+      channels.push(item);
+      if (item.categoryId === null) {
+        defaultChannel = item;
+      } else {
+        byCategoryId.set(item.categoryId, item);
+      }
+    }
+    return { enabled, defaultChannel, byCategoryId, channels };
+  }
+
+  try {
+    await ensureSchema();
+    const [userRes, channelsRes] = await Promise.all([
+      pool.query<{ delivery_to_channel_enabled: boolean }>(
+        `SELECT COALESCE(delivery_to_channel_enabled, TRUE) AS delivery_to_channel_enabled
+         FROM bot_users
+         WHERE telegram_id = $1
+         LIMIT 1`,
+        [telegramUserId],
+      ),
+      pool.query<{
+        id: number;
+        telegram_user_id: string;
+        category_id: number | null;
+        channel_chat_id: string;
+        channel_title: string;
+        updated_at: Date | string;
+      }>(
+        `SELECT id, telegram_user_id::text, category_id, channel_chat_id::text, channel_title, updated_at
+         FROM user_delivery_channels
+         WHERE telegram_user_id = $1
+         ORDER BY category_id NULLS FIRST, id ASC`,
+        [telegramUserId],
+      ),
+    ]);
+
+    const enabled = userRes.rows[0]?.delivery_to_channel_enabled !== false;
+    let defaultChannel: UserDeliveryChannelRecord | null = null;
+    const byCategoryId = new Map<number, UserDeliveryChannelRecord>();
+    const channels: UserDeliveryChannelRecord[] = [];
+
+    for (const row of channelsRes.rows) {
+      const record: UserDeliveryChannelRecord = {
+        id: Number(row.id),
+        telegramUserId: Number(row.telegram_user_id),
+        categoryId: row.category_id === null ? null : Number(row.category_id),
+        channelChatId: String(row.channel_chat_id),
+        channelTitle: row.channel_title || 'My Channel',
+        updatedAt:
+          typeof row.updated_at === 'string'
+            ? row.updated_at
+            : new Date(row.updated_at).toISOString(),
+      };
+      channels.push(record);
+      if (record.categoryId === null) {
+        defaultChannel = record;
+      } else {
+        byCategoryId.set(record.categoryId, record);
+      }
+    }
+
+    return { enabled, defaultChannel, byCategoryId, channels };
+  } catch (err) {
+    console.warn('getUserDeliveryChannelSettings warning:', err);
+    return {
+      enabled: true,
+      defaultChannel: null,
+      byCategoryId: new Map(),
+      channels: [],
+    };
+  }
+}
+
+export async function setUserDeliveryChannel(params: {
+  telegramUserId: number;
+  categoryId: number | null;
+  channelChatId: string;
+  channelTitle: string;
+}): Promise<UserDeliveryChannelRecord> {
+  const cleanTitle = (params.channelTitle || 'My Channel').trim().slice(0, 120) || 'My Channel';
+  const pool = getPool();
+
+  if (!pool) {
+    const key = previewDeliveryChannelKey(params.telegramUserId, params.categoryId);
+    const existing = previewUserDeliveryChannels.get(key);
+    const record: UserDeliveryChannelRecord = {
+      id: existing?.id ?? previewUserDeliveryChannelSeq++,
+      telegramUserId: params.telegramUserId,
+      categoryId: params.categoryId,
+      channelChatId: params.channelChatId,
+      channelTitle: cleanTitle,
+      updatedAt: new Date().toISOString(),
+    };
+    previewUserDeliveryChannels.set(key, record);
+    return record;
+  }
+
+  await ensureSchema();
+  const sql =
+    params.categoryId === null
+      ? `INSERT INTO user_delivery_channels (telegram_user_id, category_id, channel_chat_id, channel_title, updated_at)
+         VALUES ($1, NULL, $2, $3, NOW())
+         ON CONFLICT (telegram_user_id) WHERE category_id IS NULL
+         DO UPDATE SET
+           channel_chat_id = EXCLUDED.channel_chat_id,
+           channel_title = EXCLUDED.channel_title,
+           updated_at = NOW()
+         RETURNING id, telegram_user_id::text, category_id, channel_chat_id::text, channel_title, updated_at`
+      : `INSERT INTO user_delivery_channels (telegram_user_id, category_id, channel_chat_id, channel_title, updated_at)
+         VALUES ($1, $4, $2, $3, NOW())
+         ON CONFLICT (telegram_user_id, category_id) WHERE category_id IS NOT NULL
+         DO UPDATE SET
+           channel_chat_id = EXCLUDED.channel_chat_id,
+           channel_title = EXCLUDED.channel_title,
+           updated_at = NOW()
+         RETURNING id, telegram_user_id::text, category_id, channel_chat_id::text, channel_title, updated_at`;
+
+  const values =
+    params.categoryId === null
+      ? [params.telegramUserId, params.channelChatId, cleanTitle]
+      : [params.telegramUserId, params.channelChatId, cleanTitle, params.categoryId];
+
+  const res = await pool.query<{
+    id: number;
+    telegram_user_id: string;
+    category_id: number | null;
+    channel_chat_id: string;
+    channel_title: string;
+    updated_at: Date | string;
+  }>(sql, values);
+
+  const row = res.rows[0];
+  return {
+    id: Number(row.id),
+    telegramUserId: Number(row.telegram_user_id),
+    categoryId: row.category_id === null ? null : Number(row.category_id),
+    channelChatId: String(row.channel_chat_id),
+    channelTitle: row.channel_title || cleanTitle,
+    updatedAt:
+      typeof row.updated_at === 'string'
+        ? row.updated_at
+        : new Date(row.updated_at).toISOString(),
+  };
+}
+
+export async function removeUserDeliveryChannel(
+  telegramUserId: number,
+  categoryId: number | null,
+): Promise<boolean> {
+  const pool = getPool();
+  if (!pool) {
+    return previewUserDeliveryChannels.delete(
+      previewDeliveryChannelKey(telegramUserId, categoryId),
+    );
+  }
+  await ensureSchema();
+  const res =
+    categoryId === null
+      ? await pool.query(
+          `DELETE FROM user_delivery_channels
+           WHERE telegram_user_id = $1 AND category_id IS NULL`,
+          [telegramUserId],
+        )
+      : await pool.query(
+          `DELETE FROM user_delivery_channels
+           WHERE telegram_user_id = $1 AND category_id = $2`,
+          [telegramUserId, categoryId],
+        );
+  return (res.rowCount || 0) > 0;
+}
+
+export async function clearAllUserDeliveryChannels(telegramUserId: number): Promise<number> {
+  const pool = getPool();
+  if (!pool) {
+    let removed = 0;
+    for (const [k, item] of previewUserDeliveryChannels.entries()) {
+      if (item.telegramUserId === telegramUserId) {
+        previewUserDeliveryChannels.delete(k);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+  await ensureSchema();
+  const res = await pool.query(
+    'DELETE FROM user_delivery_channels WHERE telegram_user_id = $1',
+    [telegramUserId],
+  );
+  return res.rowCount || 0;
+}
+
+export async function setUserDeliveryChannelEnabled(
+  telegramUserId: number,
+  enabled: boolean,
+): Promise<boolean> {
+  const pool = getPool();
+  if (!pool) {
+    previewUserDeliveryEnabled.set(telegramUserId, enabled);
+    return true;
+  }
+  await ensureSchema();
+  await pool.query(
+    `INSERT INTO bot_users (telegram_id, delivery_to_channel_enabled, last_active_at)
+     VALUES ($1, $2, NOW())
+     ON CONFLICT (telegram_id) DO UPDATE SET
+       delivery_to_channel_enabled = EXCLUDED.delivery_to_channel_enabled,
+       last_active_at = NOW()`,
+    [telegramUserId, enabled],
+  );
+  return true;
 }

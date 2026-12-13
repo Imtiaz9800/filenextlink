@@ -15,6 +15,7 @@ CREATE TABLE IF NOT EXISTS posts (
   thumbnail_file_id TEXT,
   thumbnail_url TEXT,
   video_link TEXT,
+  filenext_file_id TEXT,
   source_chat_id BIGINT,
   source_message_id BIGINT,
   db_chat_id BIGINT NOT NULL,
@@ -36,6 +37,12 @@ CREATE TABLE IF NOT EXISTS bot_users (
   username TEXT,
   first_name TEXT,
   is_banned BOOLEAN NOT NULL DEFAULT FALSE,
+  filenext_api_key TEXT,
+  filenext_user_id TEXT,
+  filenext_key_label TEXT,
+  filenext_convert_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+  filenext_connected_at TIMESTAMPTZ,
+  delivery_to_channel_enabled BOOLEAN NOT NULL DEFAULT TRUE,
   first_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   last_active_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -81,3 +88,39 @@ CREATE TABLE IF NOT EXISTS force_sub_channels (
   invite_link TEXT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+CREATE TABLE IF NOT EXISTS converted_links (
+  id SERIAL PRIMARY KEY,
+  telegram_user_id BIGINT NOT NULL,
+  post_id INTEGER REFERENCES posts(id) ON DELETE CASCADE,
+  source_token TEXT NOT NULL,
+  user_key_hash TEXT NOT NULL,
+  converted_url TEXT NOT NULL,
+  converted_file_id TEXT,
+  developer_status TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (telegram_user_id, source_token, user_key_hash)
+);
+
+CREATE INDEX IF NOT EXISTS idx_converted_links_user ON converted_links (telegram_user_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS user_delivery_channels (
+  id SERIAL PRIMARY KEY,
+  telegram_user_id BIGINT NOT NULL,
+  category_id INTEGER REFERENCES categories(id) ON DELETE CASCADE,
+  channel_chat_id BIGINT NOT NULL,
+  channel_title TEXT NOT NULL DEFAULT 'My Channel',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_user_delivery_channels_default
+  ON user_delivery_channels (telegram_user_id)
+  WHERE category_id IS NULL;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_user_delivery_channels_category
+  ON user_delivery_channels (telegram_user_id, category_id)
+  WHERE category_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_user_delivery_channels_user
+  ON user_delivery_channels (telegram_user_id);
