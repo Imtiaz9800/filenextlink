@@ -175,6 +175,7 @@ async function initTelegramTransport(): Promise<void> {
       { command: 'start', description: 'Open catalog or start bot' },
       { command: 'search', description: 'Search posts by title' },
       { command: 'recent', description: 'Browse recent posts' },
+      { command: 'random', description: 'Get 10 random posts' },
       { command: 'api', description: 'Connect your FileNext API key' },
       { command: 'channels', description: 'Set your own delivery channels' },
       { command: 'convert', description: 'Convert a FileNext link to yours' },

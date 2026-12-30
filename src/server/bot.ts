@@ -27,6 +27,7 @@ import {
   getNextScheduledDeleteAt,
   getPostById,
   getPostsByIds,
+  getRandomPosts,
   getStats,
   getUserConversionCount,
   getUserDeliveryChannelSettings,
@@ -158,6 +159,8 @@ const pendingUserChannelInput = new Map<
 >();
 const searchCache = new Map<string, string>();
 let searchCacheSeq = 0;
+const randomBatchCache = new Map<string, number[]>();
+let randomBatchSeq = 0;
 let runtimeBotId: number | null = null;
 
 async function getRuntimeBotId(): Promise<number | null> {
@@ -181,6 +184,17 @@ function storeSearchQuery(query: string): string {
   if (searchCache.size > 400) {
     const firstKey = searchCache.keys().next().value;
     if (firstKey) searchCache.delete(firstKey);
+  }
+  return key;
+}
+
+function storeRandomBatch(postIds: number[]): string {
+  randomBatchSeq = (randomBatchSeq + 1) % 10000;
+  const key = String(randomBatchSeq);
+  randomBatchCache.set(key, postIds);
+  if (randomBatchCache.size > 400) {
+    const firstKey = randomBatchCache.keys().next().value;
+    if (firstKey) randomBatchCache.delete(firstKey);
   }
   return key;
 }
@@ -951,7 +965,7 @@ function buildWelcomeMessage(
     '🔍 <b>Search &amp; Browse</b>',
     '• Type any <b>keyword</b> in chat to search posts instantly',
     '• Tap <b>🎬 Open Catalog Mini App</b> for thumbnails, categories &amp; bulk select',
-    '• Use /recent to browse the newest uploads',
+    '• Use /recent to browse the newest uploads or /random for 10 random picks',
     '',
     '🔑 <b>Your Own FileNext Links</b>',
     '• Connect your API key via /api or <code>/key fn_live_...</code>',
@@ -969,6 +983,7 @@ function buildWelcomeMessage(
     '• /channels — Set default &amp; per-category delivery channels',
     '• /convert <code>&lt;link&gt;</code> — Convert any FileNext link directly',
     '• /recent — View the latest catalog posts',
+    '• /random — Get 10 random posts from the catalog',
     '',
     '👇 <i>Tap a button below or send a keyword to start searching:</i>',
   ].join('\n');
@@ -1212,6 +1227,50 @@ async function sendSearchPage(
   const header = query
     ? `<b>Results for "${escapeHtml(query)}"</b> (${result.total} found · Page ${page}/${totalPages})`
     : `<b>Recent Posts</b> (${result.total} total · Page ${page}/${totalPages})`;
+
+  if (editMessageId) {
+    await editMessageText(chatId, editMessageId, header, {
+      reply_markup: { inline_keyboard: rows },
+    }).catch(() => {});
+  } else {
+    await sendMessage(chatId, header, {
+      reply_markup: { inline_keyboard: rows },
+    });
+  }
+}
+
+async function sendRandomPosts(chatId: number, editMessageId?: number): Promise<void> {
+  const posts = await getRandomPosts(10);
+
+  if (posts.length === 0) {
+    const emptyText = 'No indexed posts yet.';
+    if (editMessageId) {
+      await editMessageText(chatId, editMessageId, emptyText).catch(() => {});
+    } else {
+      await sendMessage(chatId, emptyText);
+    }
+    return;
+  }
+
+  const batchKey = storeRandomBatch(posts.map((p) => p.id));
+  const rows: TelegramInlineKeyboardButton[][] = posts.map((post) => [
+    {
+      text: `${post.title.slice(0, 56)}${post.title.length > 56 ? '...' : ''}`,
+      callback_data: `get:${post.id}`,
+    },
+  ]);
+
+  rows.push([
+    { text: `📦 Send All ${posts.length}`, callback_data: `rand:all:${batchKey}` },
+    { text: '🔀 Shuffle Again', callback_data: 'rand:shuffle' },
+  ]);
+
+  const webAppUrl = getWebAppUrl();
+  if (webAppUrl) {
+    rows.push([{ text: 'Browse Full Catalog', web_app: { url: webAppUrl } }]);
+  }
+
+  const header = `🎲 <b>${posts.length} Random ${posts.length === 1 ? 'Post' : 'Posts'}</b>\n<i>Tap any post to receive it, or send all ${posts.length} at once.</i>`;
 
   if (editMessageId) {
     await editMessageText(chatId, editMessageId, header, {
@@ -3524,6 +3583,11 @@ async function handlePrivateMessage(msg: TelegramMessage): Promise<void> {
     return;
   }
 
+  if (text === '/random' || text.startsWith('/random@')) {
+    await sendRandomPosts(msg.chat.id);
+    return;
+  }
+
   if (text.startsWith('/search')) {
     const query = text.replace(/^\/search(@\w+)?\s*/i, '').trim();
     if (!query) {
@@ -4149,6 +4213,44 @@ async function handleCallbackQuery(query: TelegramCallbackQuery): Promise<void> 
     const searchText = searchCache.get(queryKey || '') || '';
     await answerCallbackQuery(query.id).catch(() => {});
     await sendSearchPage(chatId, searchText, page, messageId);
+    return;
+  }
+
+  if (data === 'rand:shuffle') {
+    await answerCallbackQuery(query.id, 'Shuffling...').catch(() => {});
+    await sendRandomPosts(chatId, messageId);
+    return;
+  }
+
+  if (data.startsWith('rand:all:')) {
+    const batchKey = data.slice('rand:all:'.length);
+    const ids = randomBatchCache.get(batchKey);
+    if (!ids || ids.length === 0) {
+      await answerCallbackQuery(
+        query.id,
+        'This list expired. Tap Shuffle Again for fresh posts.',
+        true,
+      ).catch(() => {});
+      return;
+    }
+
+    const missingFsub = await getMissingForceSubChannels(userId);
+    if (missingFsub.length > 0) {
+      await answerCallbackQuery(query.id, 'Please join our required channel(s) first.', true).catch(
+        () => {},
+      );
+      await sendForceSubPrompt(chatId, missingFsub, 'start');
+      return;
+    }
+
+    await answerCallbackQuery(query.id, `Sending ${ids.length} random posts...`).catch(() => {});
+    const res = await deliverPostsToTelegramUser(userId, ids, 'bot');
+    await sendMessage(
+      chatId,
+      `Delivered <b>${res.delivered}</b> random ${res.delivered === 1 ? 'post' : 'posts'}${
+        res.failed > 0 ? ` (${res.failed} unavailable)` : ''
+      }.`,
+    );
     return;
   }
 

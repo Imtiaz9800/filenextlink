@@ -446,6 +446,36 @@ export async function getPostsByIds(ids: number[]): Promise<DbPostRecord[]> {
   }
 }
 
+export async function getRandomPosts(limit = 10): Promise<DbPostRecord[]> {
+  const safeLimit = Math.max(1, Math.min(20, Math.floor(limit || 10)));
+
+  if (!hasD1Database()) {
+    const shuffled = [...previewPosts];
+    for (let i = shuffled.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+    }
+    return shuffled.slice(0, safeLimit);
+  }
+
+  try {
+    await ensureSchema();
+    const res = await d1Query<Record<string, unknown>>(
+      `SELECT id, title, caption, thumbnail_file_id, thumbnail_url, video_link,
+              filenext_file_id, category_id, source_chat_id, source_message_id,
+              db_chat_id, db_message_id, deliver_count, created_at
+       FROM posts
+       ORDER BY RANDOM()
+       LIMIT ?`,
+      [safeLimit],
+    );
+    return res.results.map(normalizePostRow);
+  } catch (error) {
+    console.error('Database getRandomPosts failed:', error);
+    throw new Error('Failed to load random posts.', { cause: error });
+  }
+}
+
 export async function findPostByChannelMessage(
   chatId: string,
   messageId: number,
