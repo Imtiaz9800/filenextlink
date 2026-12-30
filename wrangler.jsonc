@@ -11,5 +11,12 @@
     "binding": "ASSETS",
     "not_found_handling": "single-page-application",
     "run_worker_first": ["/api/*"]
-  }
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "filenext",
+      "database_id": "d6b80daa-374e-468f-8e6a-b6ab59b4628b"
+    }
+  ]
 }

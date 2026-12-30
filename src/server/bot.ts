@@ -24,6 +24,7 @@ import {
   getFilenextConversionStats,
   getForceSubChannelById,
   getHighestSourceMessageId,
+  getNextScheduledDeleteAt,
   getPostById,
   getPostsByIds,
   getStats,
@@ -46,6 +47,7 @@ import {
   saveUserFilenextApiKey,
   scheduleMessagesForDeletion,
   setCategorySourceChannel,
+  setScheduledDeleteListener,
   setSetting,
   setUserBanned,
   setUserDeliveryChannel,
@@ -808,43 +810,84 @@ export async function deliverPostsToTelegramUser(
 
 export function startAutoDeleteSweeper(): () => void {
   let sweeping = false;
+  let stopped = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let scheduledWakeAt: number | null = null;
+
+  const MAX_IDLE_SLEEP_MS = 60 * 60_000; // Safety re-check every 1h when queue is empty
+  const MIN_DELAY_MS = 1_500;
+
+  const clearTimer = () => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    scheduledWakeAt = null;
+  };
+
+  const scheduleNext = (targetMs: number | null) => {
+    if (stopped) return;
+    const now = Date.now();
+    const wakeAt =
+      targetMs !== null ? Math.max(now + MIN_DELAY_MS, targetMs + 500) : now + MAX_IDLE_SLEEP_MS;
+    if (scheduledWakeAt !== null && scheduledWakeAt <= wakeAt && timer) {
+      return;
+    }
+    clearTimer();
+    scheduledWakeAt = wakeAt;
+    const delay = Math.min(Math.max(MIN_DELAY_MS, wakeAt - now), MAX_IDLE_SLEEP_MS);
+    timer = setTimeout(() => {
+      timer = null;
+      scheduledWakeAt = null;
+      void runSweep();
+    }, delay);
+  };
 
   const runSweep = async () => {
-    if (sweeping || !getBotToken()) return;
+    if (stopped || sweeping || !getBotToken()) return;
     sweeping = true;
     try {
       const due = await popDueScheduledDeletes(100);
-      if (due.length === 0) return;
+      if (due.length > 0) {
+        const byChat = new Map<string, number[]>();
+        for (const item of due) {
+          const list = byChat.get(item.chatId) || [];
+          list.push(item.messageId);
+          byChat.set(item.chatId, list);
+        }
 
-      const byChat = new Map<string, number[]>();
-      for (const item of due) {
-        const list = byChat.get(item.chatId) || [];
-        list.push(item.messageId);
-        byChat.set(item.chatId, list);
+        for (const [chatId, messageIds] of byChat.entries()) {
+          await deleteMessages(chatId, messageIds).catch(() => {});
+        }
       }
 
-      for (const [chatId, messageIds] of byChat.entries()) {
-        await deleteMessages(chatId, messageIds).catch(() => {});
+      // If we hit the batch cap, run again promptly; otherwise sleep until next due row
+      if (due.length >= 100) {
+        scheduleNext(Date.now() + 2_000);
+      } else {
+        const nextDueAt = await getNextScheduledDeleteAt();
+        scheduleNext(nextDueAt);
       }
     } catch (err) {
       console.error('Auto-delete sweeper error:', err);
+      scheduleNext(Date.now() + 60_000);
     } finally {
       sweeping = false;
     }
   };
 
-  const interval = setInterval(() => {
-    void runSweep();
-  }, 15_000);
+  // Wake immediately whenever new messages are scheduled sooner than the current timer
+  setScheduledDeleteListener((nextDueMs) => {
+    scheduleNext(nextDueMs);
+  });
 
-  // Run an initial sweep shortly after startup to clear any messages that became due during restarts
-  const startupTimer = setTimeout(() => {
-    void runSweep();
-  }, 4_000);
+  // Run one initial sweep shortly after startup to clear any messages due during restarts
+  scheduleNext(Date.now() + 4_000);
 
   return () => {
-    clearInterval(interval);
-    clearTimeout(startupTimer);
+    stopped = true;
+    setScheduledDeleteListener(null);
+    clearTimer();
   };
 }
 

@@ -10,7 +10,7 @@ import {
   getPostById,
   getPostsByIds,
   getSetting,
-  hasNeonDatabase,
+  hasDatabase,
   isUserBanned,
   listCategories,
   listPosts,
@@ -807,7 +807,7 @@ async function createApp() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Filenext server listening on http://0.0.0.0:${PORT}`);
-    if (hasNeonDatabase()) {
+    if (hasDatabase()) {
       void ensureSchema()
         .then(async () => {
           const migrated = await getSetting('title_parser_v2_migrated');
@@ -818,7 +818,7 @@ async function createApp() {
           }
         })
         .catch((err) => {
-          console.error('Neon schema init deferred error:', err);
+          console.error('Cloudflare D1 schema init deferred error:', err);
         });
     }
     void initTelegramTransport();

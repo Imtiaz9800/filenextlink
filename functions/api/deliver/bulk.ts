@@ -10,7 +10,7 @@ import {
   getConfiguredDeveloperApiKeyCf,
   getMissingForceSubChannelsCf,
   getPostsByIdsCf,
-  getSql,
+  getDb,
   getUserFilenextConfigCf,
   isUserBannedCf,
   jsonResponse,
@@ -23,9 +23,9 @@ import {
 } from '../../_lib/cf';
 
 export async function onRequestPost(context: CfPagesContext): Promise<Response> {
-  const sql = getSql(context.env);
-  if (!sql) {
-    return jsonResponse({ error: 'DATABASE_URL is not configured.' }, 503);
+  const db = getDb(context.env);
+  if (!db) {
+    return jsonResponse({ error: 'Cloudflare D1 binding "DB" is not configured.' }, 503);
   }
 
   try {
@@ -55,7 +55,7 @@ export async function onRequestPost(context: CfPagesContext): Promise<Response> 
       return jsonResponse({ error: 'No valid post IDs provided.' }, 400);
     }
 
-    const posts = await getPostsByIdsCf(sql, postIds);
+    const posts = await getPostsByIdsCf(db, postIds);
     if (posts.length === 0) {
       return jsonResponse({ error: 'Selected posts were not found.' }, 404);
     }
@@ -77,23 +77,23 @@ export async function onRequestPost(context: CfPagesContext): Promise<Response> 
         }
       };
 
-      const { isNew } = await upsertBotUserCf(sql, verified.user);
+      const { isNew } = await upsertBotUserCf(db, verified.user);
       if (isNew) {
-        runBg(sendNewUserLogCf(botToken, sql, context.env, verified.user, 'Mini App'));
+        runBg(sendNewUserLogCf(botToken, db, context.env, verified.user, 'Mini App'));
       }
-      if (await isUserBannedCf(sql, verified.user.id)) {
+      if (await isUserBannedCf(db, verified.user.id)) {
         return jsonResponse({ error: 'Your account is restricted.' }, 403);
       }
 
       const missingFsub = await getMissingForceSubChannelsCf(
         botToken,
-        sql,
+        db,
         context.env,
         verified.user.id,
       );
       if (missingFsub.length > 0) {
         const batchToken = await createBulkBatchCf(
-          sql,
+          db,
           posts.map((p) => Number(p.id)),
         );
         if (botUsername) {
@@ -121,20 +121,20 @@ export async function onRequestPost(context: CfPagesContext): Promise<Response> 
 
       let convertedByPostId: Map<number, CfConvertedPostPayload> | undefined;
       const [userFilenextConfig, developerKey] = await Promise.all([
-        getUserFilenextConfigCf(sql, verified.user.id),
-        getConfiguredDeveloperApiKeyCf(sql, context.env),
+        getUserFilenextConfigCf(db, verified.user.id),
+        getConfiguredDeveloperApiKeyCf(db, context.env),
       ]);
 
       if (userFilenextConfig?.apiKey && userFilenextConfig.convertEnabled && developerKey) {
         const resolved = await resolveCachedConvertedLinksCf(
-          sql,
+          db,
           verified.user.id,
           userFilenextConfig.apiKey,
           posts,
         );
         if (!resolved.allCached && botUsername) {
           const batchToken = await createBulkBatchCf(
-            sql,
+            db,
             posts.map((p) => Number(p.id)),
           );
           const deepLink = `https://t.me/${encodeURIComponent(botUsername)}?start=batch_${batchToken}`;
@@ -154,14 +154,14 @@ export async function onRequestPost(context: CfPagesContext): Promise<Response> 
 
       const result = await deliverPostsToUserCf(
         botToken,
-        sql,
+        db,
         verified.user.id,
         posts,
         convertedByPostId,
       );
       if (result.delivered > 0) {
         runBg(
-          sendFileDeliveryLogCf(botToken, sql, context.env, {
+          sendFileDeliveryLogCf(botToken, db, context.env, {
             user: verified.user,
             posts: result.deliveredPosts,
             via: 'miniapp',
@@ -191,7 +191,7 @@ export async function onRequestPost(context: CfPagesContext): Promise<Response> 
 
       if (botUsername) {
         const batchToken = await createBulkBatchCf(
-          sql,
+          db,
           posts.map((p) => Number(p.id)),
         );
         const deepLink = `https://t.me/${encodeURIComponent(botUsername)}?start=batch_${batchToken}`;
@@ -217,7 +217,7 @@ export async function onRequestPost(context: CfPagesContext): Promise<Response> 
 
     if (botUsername) {
       const batchToken = await createBulkBatchCf(
-        sql,
+        db,
         posts.map((p) => Number(p.id)),
       );
       const deepLink = `https://t.me/${encodeURIComponent(botUsername)}?start=batch_${batchToken}`;

@@ -1,8 +1,25 @@
-import { neon, type NeonQueryFunction } from '@neondatabase/serverless';
 import type { CatalogPost, DbPostRecord } from '../../src/shared/types';
 
+export interface D1PreparedStatementLike {
+  bind(...values: unknown[]): D1PreparedStatementLike;
+  first<T = Record<string, unknown>>(): Promise<T | null>;
+  all<T = Record<string, unknown>>(): Promise<{
+    results?: T[];
+    success?: boolean;
+    meta?: { changes?: number; last_row_id?: number };
+  }>;
+  run(): Promise<{
+    success?: boolean;
+    meta?: { changes?: number; last_row_id?: number };
+  }>;
+}
+
+export interface D1DatabaseLike {
+  prepare(query: string): D1PreparedStatementLike;
+}
+
 export interface CfEnv {
-  DATABASE_URL?: string;
+  DB?: D1DatabaseLike;
   BOT_TOKEN?: string;
   BOT_USERNAME?: string;
   ADMIN_IDS?: string;
@@ -24,8 +41,6 @@ export interface CfTelegramUser {
   username?: string;
 }
 
-export type NeonSql = NeonQueryFunction<false, false>;
-
 export const MAX_BULK_SELECTION = 20;
 const DEFAULT_AUTO_DELETE_MINUTES = 10;
 
@@ -41,17 +56,43 @@ export function jsonResponse(data: unknown, status = 200): Response {
   });
 }
 
-export function getSql(env: CfEnv): NeonSql | null {
-  const url = (env.DATABASE_URL || '').trim();
-  if (!url || !url.startsWith('postgres')) {
-    return null;
-  }
-  return neon(url);
+export function getDb(env: CfEnv): D1DatabaseLike | null {
+  return env.DB ?? null;
 }
 
 export function getBotToken(env: CfEnv): string | null {
   const token = (env.BOT_TOKEN || '').trim();
   return token || null;
+}
+
+export function normalizePostRowCf(row: Record<string, unknown>): DbPostRecord {
+  return {
+    id: Number(row.id),
+    title: String(row.title ?? ''),
+    caption: String(row.caption ?? ''),
+    thumbnail_file_id: row.thumbnail_file_id ? String(row.thumbnail_file_id) : null,
+    thumbnail_url: row.thumbnail_url ? String(row.thumbnail_url) : null,
+    video_link: row.video_link ? String(row.video_link) : null,
+    filenext_file_id: row.filenext_file_id ? String(row.filenext_file_id) : null,
+    source_chat_id:
+      row.source_chat_id !== null && row.source_chat_id !== undefined
+        ? String(row.source_chat_id)
+        : null,
+    source_message_id:
+      row.source_message_id !== null && row.source_message_id !== undefined
+        ? Number(row.source_message_id)
+        : null,
+    db_chat_id: String(row.db_chat_id ?? ''),
+    db_message_id: Number(row.db_message_id ?? 0),
+    category_id:
+      row.category_id !== null && row.category_id !== undefined
+        ? Number(row.category_id)
+        : null,
+    category_name: row.category_name ? String(row.category_name) : null,
+    deliver_count: Number(row.deliver_count ?? 0),
+    created_at:
+      typeof row.created_at === 'string' ? row.created_at : new Date().toISOString(),
+  };
 }
 
 export function toCatalogPost(row: DbPostRecord): CatalogPost {
@@ -219,19 +260,32 @@ export async function verifyTelegramInitData(
 }
 
 export async function upsertBotUserCf(
-  sql: NeonSql,
+  db: D1DatabaseLike,
   user: CfTelegramUser,
 ): Promise<{ isNew: boolean }> {
-  const rows = (await sql`
-    INSERT INTO bot_users (telegram_id, username, first_name, last_active_at)
-    VALUES (${String(user.id)}, ${user.username || null}, ${user.first_name || null}, NOW())
-    ON CONFLICT (telegram_id) DO UPDATE SET
-      username = COALESCE(EXCLUDED.username, bot_users.username),
-      first_name = COALESCE(EXCLUDED.first_name, bot_users.first_name),
-      last_active_at = NOW()
-    RETURNING (xmax = 0) AS is_new
-  `) as Array<{ is_new: boolean }>;
-  return { isNew: Boolean(rows[0]?.is_new) };
+  const nowIso = new Date().toISOString();
+  const ins = await db
+    .prepare(
+      `INSERT OR IGNORE INTO bot_users (telegram_id, username, first_name, first_seen_at, last_active_at)
+       VALUES (?, ?, ?, ?, ?)`,
+    )
+    .bind(user.id, user.username || null, user.first_name || null, nowIso, nowIso)
+    .run();
+
+  const isNew = Number(ins.meta?.changes || 0) > 0;
+  if (!isNew) {
+    await db
+      .prepare(
+        `UPDATE bot_users
+         SET username = COALESCE(?, username),
+             first_name = COALESCE(?, first_name),
+             last_active_at = ?
+         WHERE telegram_id = ?`,
+      )
+      .bind(user.username || null, user.first_name || null, nowIso, user.id)
+      .run();
+  }
+  return { isNew };
 }
 
 function normalizeOptionalChannelId(raw?: string | null): string | null {
@@ -243,15 +297,15 @@ function normalizeOptionalChannelId(raw?: string | null): string | null {
 }
 
 export async function getConfiguredLogChannelIdCf(
-  sql: NeonSql,
+  db: D1DatabaseLike,
   env: CfEnv,
 ): Promise<string | null> {
   try {
-    const rows = (await sql`
-      SELECT value FROM bot_settings WHERE key = 'log_channel_id' LIMIT 1
-    `) as Array<{ value: string }>;
-    if (rows[0]?.value !== undefined) {
-      return normalizeOptionalChannelId(rows[0].value);
+    const row = await db
+      .prepare(`SELECT value FROM bot_settings WHERE key = 'log_channel_id' LIMIT 1`)
+      .first<{ value: string }>();
+    if (row?.value !== undefined) {
+      return normalizeOptionalChannelId(row.value);
     }
   } catch {
     // Fallback to env var if table query fails
@@ -272,13 +326,13 @@ function formatUserDisplayCf(user: CfTelegramUser): string {
 
 export async function sendNewUserLogCf(
   botToken: string,
-  sql: NeonSql,
+  db: D1DatabaseLike,
   env: CfEnv,
   user: CfTelegramUser,
   source = 'Mini App',
 ): Promise<void> {
   try {
-    const logChannelId = await getConfiguredLogChannelIdCf(sql, env);
+    const logChannelId = await getConfiguredLogChannelIdCf(db, env);
     if (!logChannelId) return;
 
     const fullName =
@@ -306,7 +360,7 @@ export async function sendNewUserLogCf(
 
 export async function sendFileDeliveryLogCf(
   botToken: string,
-  sql: NeonSql,
+  db: D1DatabaseLike,
   env: CfEnv,
   params: {
     user: CfTelegramUser;
@@ -317,7 +371,7 @@ export async function sendFileDeliveryLogCf(
 ): Promise<void> {
   if (params.posts.length === 0) return;
   try {
-    const logChannelId = await getConfiguredLogChannelIdCf(sql, env);
+    const logChannelId = await getConfiguredLogChannelIdCf(db, env);
     if (!logChannelId) return;
 
     const via = params.via || 'miniapp';
@@ -364,49 +418,63 @@ export async function sendFileDeliveryLogCf(
   }
 }
 
-export async function isUserBannedCf(sql: NeonSql, telegramUserId: number): Promise<boolean> {
-  const rows = (await sql`
-    SELECT is_banned FROM bot_users WHERE telegram_id = ${String(telegramUserId)} LIMIT 1
-  `) as Array<{ is_banned: boolean }>;
-  return Boolean(rows[0]?.is_banned);
+export async function isUserBannedCf(
+  db: D1DatabaseLike,
+  telegramUserId: number,
+): Promise<boolean> {
+  const row = await db
+    .prepare(`SELECT is_banned FROM bot_users WHERE telegram_id = ? LIMIT 1`)
+    .bind(telegramUserId)
+    .first<{ is_banned: number }>();
+  return Boolean(Number(row?.is_banned || 0));
 }
 
-export async function getPostsByIdsCf(sql: NeonSql, ids: number[]): Promise<DbPostRecord[]> {
+export async function getPostsByIdsCf(
+  db: D1DatabaseLike,
+  ids: number[],
+): Promise<DbPostRecord[]> {
   const cleanIds = Array.from(
     new Set(ids.filter((id) => Number.isInteger(id) && id > 0)),
   ).slice(0, MAX_BULK_SELECTION);
   if (cleanIds.length === 0) return [];
 
-  const rows = (await sql`
-    SELECT * FROM posts WHERE id = ANY(${cleanIds}::int[])
-  `) as DbPostRecord[];
+  const placeholders = cleanIds.map(() => '?').join(', ');
+  const res = await db
+    .prepare(`SELECT * FROM posts WHERE id IN (${placeholders})`)
+    .bind(...cleanIds)
+    .all<Record<string, unknown>>();
 
-  const byId = new Map(rows.map((r) => [Number(r.id), r]));
+  const rows = (res.results || []).map(normalizePostRowCf);
+  const byId = new Map(rows.map((r) => [r.id, r]));
   return cleanIds
     .map((id) => byId.get(id))
     .filter((item): item is DbPostRecord => Boolean(item));
 }
 
-export async function createBulkBatchCf(sql: NeonSql, postIds: number[]): Promise<string> {
+export async function createBulkBatchCf(
+  db: D1DatabaseLike,
+  postIds: number[],
+): Promise<string> {
   const limited = postIds.slice(0, MAX_BULK_SELECTION);
   const bytes = new Uint8Array(6);
   crypto.getRandomValues(bytes);
   const token = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  const expiresAtIso = new Date(Date.now() + 24 * 3600_000).toISOString();
 
-  await sql`
-    INSERT INTO bulk_batches (token, post_ids)
-    VALUES (${token}, ${limited}::int[])
-  `;
+  await db
+    .prepare(`INSERT INTO bulk_batches (token, post_ids, expires_at) VALUES (?, ?, ?)`)
+    .bind(token, JSON.stringify(limited), expiresAtIso)
+    .run();
 
   return token;
 }
 
-async function getAutoDeleteMinutesCf(sql: NeonSql): Promise<number> {
-  const rows = (await sql`
-    SELECT value FROM bot_settings WHERE key = 'auto_delete_minutes' LIMIT 1
-  `) as Array<{ value: string }>;
-  if (!rows[0]?.value) return DEFAULT_AUTO_DELETE_MINUTES;
-  const parsed = Number.parseInt(rows[0].value, 10);
+async function getAutoDeleteMinutesCf(db: D1DatabaseLike): Promise<number> {
+  const row = await db
+    .prepare(`SELECT value FROM bot_settings WHERE key = 'auto_delete_minutes' LIMIT 1`)
+    .first<{ value: string }>();
+  if (!row?.value) return DEFAULT_AUTO_DELETE_MINUTES;
+  const parsed = Number.parseInt(row.value, 10);
   if (!Number.isFinite(parsed) || parsed < 0) return DEFAULT_AUTO_DELETE_MINUTES;
   return Math.min(1440, parsed);
 }
@@ -503,15 +571,15 @@ function replaceFilenextUrlsInCaptionCf(
 }
 
 export async function getConfiguredDeveloperApiKeyCf(
-  sql: NeonSql,
+  db: D1DatabaseLike,
   env: CfEnv,
 ): Promise<string | null> {
   try {
-    const rows = (await sql`
-      SELECT value FROM bot_settings WHERE key = 'filenext_developer_key' LIMIT 1
-    `) as Array<{ value: string }>;
-    if (rows[0]?.value !== undefined) {
-      const val = rows[0].value.trim();
+    const row = await db
+      .prepare(`SELECT value FROM bot_settings WHERE key = 'filenext_developer_key' LIMIT 1`)
+      .first<{ value: string }>();
+    if (row?.value !== undefined) {
+      const val = row.value.trim();
       if (!val || val.toLowerCase() === 'none' || val.toLowerCase() === 'off') {
         return null;
       }
@@ -528,28 +596,29 @@ export async function getConfiguredDeveloperApiKeyCf(
 }
 
 export async function getUserFilenextConfigCf(
-  sql: NeonSql,
+  db: D1DatabaseLike,
   telegramUserId: number,
 ): Promise<{ apiKey: string | null; convertEnabled: boolean } | null> {
   try {
-    const rows = (await sql`
-      SELECT filenext_api_key, COALESCE(filenext_convert_enabled, TRUE) AS filenext_convert_enabled
-      FROM bot_users
-      WHERE telegram_id = ${String(telegramUserId)}
-      LIMIT 1
-    `) as Array<{
-      filenext_api_key: string | null;
-      filenext_convert_enabled: boolean;
-    }>;
-    const row = rows[0];
+    const row = await db
+      .prepare(
+        `SELECT filenext_api_key, COALESCE(filenext_convert_enabled, 1) AS filenext_convert_enabled
+         FROM bot_users
+         WHERE telegram_id = ?
+         LIMIT 1`,
+      )
+      .bind(telegramUserId)
+      .first<{
+        filenext_api_key: string | null;
+        filenext_convert_enabled: number;
+      }>();
     if (!row) return null;
     const apiKey = row.filenext_api_key?.trim() || null;
     return {
       apiKey: isValidFilenextApiKeyCf(apiKey) ? apiKey : null,
-      convertEnabled: row.filenext_convert_enabled !== false,
+      convertEnabled: Number(row.filenext_convert_enabled ?? 1) !== 0,
     };
   } catch {
-    // Columns may not exist yet before bot schema migration runs
     return null;
   }
 }
@@ -560,7 +629,7 @@ export interface CfConvertedPostPayload {
 }
 
 export async function resolveCachedConvertedLinksCf(
-  sql: NeonSql,
+  db: D1DatabaseLike,
   telegramUserId: number,
   userApiKey: string,
   posts: DbPostRecord[],
@@ -589,16 +658,21 @@ export async function resolveCachedConvertedLinksCf(
 
   const userKeyHash = await sha256HexCf(userApiKey);
   const tokenList = Array.from(allTokens);
+  const placeholders = tokenList.map(() => '?').join(', ');
 
   let cachedRows: Array<{ source_token: string; converted_url: string }> = [];
   try {
-    cachedRows = (await sql`
-      SELECT source_token, converted_url
-      FROM converted_links
-      WHERE telegram_user_id = ${String(telegramUserId)}::bigint
-        AND user_key_hash = ${userKeyHash}
-        AND source_token = ANY(${tokenList}::text[])
-    `) as Array<{ source_token: string; converted_url: string }>;
+    const res = await db
+      .prepare(
+        `SELECT source_token, converted_url
+         FROM converted_links
+         WHERE telegram_user_id = ?
+           AND user_key_hash = ?
+           AND source_token IN (${placeholders})`,
+      )
+      .bind(telegramUserId, userKeyHash, ...tokenList)
+      .all<{ source_token: string; converted_url: string }>();
+    cachedRows = res.results || [];
   } catch {
     return { allCached: false, hasAnyFilenextLink: true, convertedByPostId };
   }
@@ -647,36 +721,39 @@ export interface CfUserDeliveryChannelSettings {
 }
 
 async function getUserDeliveryChannelsCf(
-  sql: NeonSql,
+  db: D1DatabaseLike,
   telegramUserId: number,
 ): Promise<CfUserDeliveryChannelSettings> {
   try {
-    const [rawUserRows, rawChannelRows] = await Promise.all([
-      sql`
-        SELECT COALESCE(delivery_to_channel_enabled, TRUE) AS delivery_to_channel_enabled
-        FROM bot_users
-        WHERE telegram_id = ${String(telegramUserId)}
-        LIMIT 1
-      `,
-      sql`
-        SELECT category_id, channel_chat_id::text, channel_title
-        FROM user_delivery_channels
-        WHERE telegram_user_id = ${String(telegramUserId)}::bigint
-      `,
+    const [userRow, channelRes] = await Promise.all([
+      db
+        .prepare(
+          `SELECT COALESCE(delivery_to_channel_enabled, 1) AS delivery_to_channel_enabled
+           FROM bot_users
+           WHERE telegram_id = ?
+           LIMIT 1`,
+        )
+        .bind(telegramUserId)
+        .first<{ delivery_to_channel_enabled: number }>(),
+      db
+        .prepare(
+          `SELECT category_id, channel_chat_id, channel_title
+           FROM user_delivery_channels
+           WHERE telegram_user_id = ?`,
+        )
+        .bind(telegramUserId)
+        .all<{
+          category_id: number | null;
+          channel_chat_id: string;
+          channel_title: string;
+        }>(),
     ]);
 
-    const userRows = rawUserRows as Array<{ delivery_to_channel_enabled: boolean }>;
-    const channelRows = rawChannelRows as Array<{
-      category_id: number | null;
-      channel_chat_id: string;
-      channel_title: string;
-    }>;
-
-    const enabled = userRows[0]?.delivery_to_channel_enabled !== false;
+    const enabled = Number(userRow?.delivery_to_channel_enabled ?? 1) !== 0;
     let defaultChannel: CfUserDeliveryChannelTarget | null = null;
     const byCategoryId = new Map<number, CfUserDeliveryChannelTarget>();
 
-    for (const row of channelRows) {
+    for (const row of channelRes.results || []) {
       const target: CfUserDeliveryChannelTarget = {
         chatId: String(row.channel_chat_id),
         title: row.channel_title || 'My Channel',
@@ -690,7 +767,6 @@ async function getUserDeliveryChannelsCf(
 
     return { enabled, defaultChannel, byCategoryId };
   } catch {
-    // Table/column may not exist yet before bot schema migration runs
     return { enabled: true, defaultChannel: null, byCategoryId: new Map() };
   }
 }
@@ -762,7 +838,7 @@ async function sendConvertedPostMessageCf(
 
 export async function deliverPostsToUserCf(
   botToken: string,
-  sql: NeonSql,
+  db: D1DatabaseLike,
   telegramUserId: number,
   posts: DbPostRecord[],
   convertedByPostId?: Map<number, CfConvertedPostPayload>,
@@ -773,7 +849,7 @@ export async function deliverPostsToUserCf(
   channelDelivered: number;
   deliveredPosts: Array<{ id: number; title: string }>;
 }> {
-  const channelSettings = await getUserDeliveryChannelsCf(sql, telegramUserId);
+  const channelSettings = await getUserDeliveryChannelsCf(db, telegramUserId);
 
   let delivered = 0;
   let failed = 0;
@@ -926,17 +1002,26 @@ export async function deliverPostsToUserCf(
   }
 
   if (deliveredIds.length > 0) {
-    await sql`
-      INSERT INTO deliveries (telegram_user_id, post_id, via)
-      SELECT ${String(telegramUserId)}::bigint, pid, 'miniapp'
-      FROM UNNEST(${deliveredIds}::int[]) AS pid
-    `.catch(() => {});
+    const placeholders = deliveredIds.map(() => '?').join(', ');
+    await db
+      .prepare(`UPDATE posts SET deliver_count = deliver_count + 1 WHERE id IN (${placeholders})`)
+      .bind(...deliveredIds)
+      .run()
+      .catch(() => {});
 
-    await sql`
-      UPDATE posts
-      SET deliver_count = deliver_count + 1
-      WHERE id = ANY(${deliveredIds}::int[])
-    `.catch(() => {});
+    const nowIso = new Date().toISOString();
+    const tuples = deliveredIds.map(() => '(?, ?, ?, ?)').join(', ');
+    const params: unknown[] = [];
+    for (const pid of deliveredIds) {
+      params.push(telegramUserId, pid, 'miniapp', nowIso);
+    }
+    await db
+      .prepare(
+        `INSERT INTO deliveries (telegram_user_id, post_id, via, delivered_at) VALUES ${tuples}`,
+      )
+      .bind(...params)
+      .run()
+      .catch(() => {});
   }
 
   if (channelDeliveredCounts.size > 0) {
@@ -975,7 +1060,7 @@ export async function deliverPostsToUserCf(
   }
 
   if (sentDmMessageIds.length > 0) {
-    const autoDeleteMinutes = await getAutoDeleteMinutesCf(sql).catch(
+    const autoDeleteMinutes = await getAutoDeleteMinutesCf(db).catch(
       () => DEFAULT_AUTO_DELETE_MINUTES,
     );
     if (autoDeleteMinutes > 0) {
@@ -998,12 +1083,20 @@ export async function deliverPostsToUserCf(
       }
 
       const deleteAtIso = new Date(Date.now() + autoDeleteMinutes * 60_000).toISOString();
-      await sql`
-        INSERT INTO scheduled_deletes (chat_id, message_id, delete_at)
-        SELECT ${String(telegramUserId)}::bigint, mid, ${deleteAtIso}::timestamptz
-        FROM UNNEST(${sentDmMessageIds}::bigint[]) AS mid
-        ON CONFLICT (chat_id, message_id) DO UPDATE SET delete_at = EXCLUDED.delete_at
-      `.catch(() => {});
+      const tuples = sentDmMessageIds.map(() => '(?, ?, ?)').join(', ');
+      const params: unknown[] = [];
+      for (const mid of sentDmMessageIds) {
+        params.push(String(telegramUserId), mid, deleteAtIso);
+      }
+      await db
+        .prepare(
+          `INSERT INTO scheduled_deletes (chat_id, message_id, delete_at)
+           VALUES ${tuples}
+           ON CONFLICT (chat_id, message_id) DO UPDATE SET delete_at = excluded.delete_at`,
+        )
+        .bind(...params)
+        .run()
+        .catch(() => {});
     }
   }
 
@@ -1028,7 +1121,7 @@ function isAdminCf(env: CfEnv, userId: number): boolean {
 
 export async function getMissingForceSubChannelsCf(
   botToken: string,
-  sql: NeonSql,
+  db: D1DatabaseLike,
   env: CfEnv,
   userId: number,
 ): Promise<CfForceSubChannel[]> {
@@ -1036,15 +1129,22 @@ export async function getMissingForceSubChannelsCf(
 
   let channels: CfForceSubChannel[] = [];
   try {
-    const [rawEnabledRows, rawChannelRows] = await Promise.all([
-      sql`SELECT value FROM bot_settings WHERE key = 'force_sub_enabled' LIMIT 1`,
-      sql`SELECT id::int, chat_id::text, title, invite_link FROM force_sub_channels ORDER BY id ASC`,
+    const [enabledRow, channelRes] = await Promise.all([
+      db
+        .prepare(`SELECT value FROM bot_settings WHERE key = 'force_sub_enabled' LIMIT 1`)
+        .first<{ value: string }>(),
+      db
+        .prepare(`SELECT id, chat_id, title, invite_link FROM force_sub_channels ORDER BY id ASC`)
+        .all<{ id: number; chat_id: string; title: string; invite_link: string | null }>(),
     ]);
-    const enabledRows = rawEnabledRows as Array<{ value: string }>;
-    if (enabledRows[0]?.value === 'false') return [];
-    channels = rawChannelRows as CfForceSubChannel[];
+    if (enabledRow?.value === 'false') return [];
+    channels = (channelRes.results || []).map((c) => ({
+      id: Number(c.id),
+      chat_id: String(c.chat_id),
+      title: String(c.title || 'Channel'),
+      invite_link: c.invite_link ? String(c.invite_link) : null,
+    }));
   } catch {
-    // Table may not exist yet before bot startup migration
     return [];
   }
 
@@ -1086,9 +1186,11 @@ export async function getMissingForceSubChannelsCf(
           );
           if (created?.invite_link) {
             inviteLink = created.invite_link;
-            await sql`UPDATE force_sub_channels SET invite_link = ${inviteLink} WHERE id = ${ch.id}`.catch(
-              () => {},
-            );
+            await db
+              .prepare(`UPDATE force_sub_channels SET invite_link = ? WHERE id = ?`)
+              .bind(inviteLink, ch.id)
+              .run()
+              .catch(() => {});
           }
         } catch {
           // Ignore invite link generation failure here

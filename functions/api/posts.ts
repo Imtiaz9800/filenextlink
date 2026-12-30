@@ -6,16 +6,20 @@ import type {
 import {
   type CfPagesContext,
   ensureBotUsername,
-  getSql,
+  getDb,
   jsonResponse,
+  normalizePostRowCf,
   toCatalogPost,
 } from '../_lib/cf';
 
 export async function onRequestGet(context: CfPagesContext): Promise<Response> {
-  const sql = getSql(context.env);
-  if (!sql) {
+  const db = getDb(context.env);
+  if (!db) {
     return jsonResponse(
-      { error: 'DATABASE_URL is not configured in Cloudflare environment variables.' },
+      {
+        error:
+          'Cloudflare D1 binding "DB" is not configured on this Worker. Bind your D1 database as DB in Settings -> Bindings.',
+      },
       503,
     );
   }
@@ -32,196 +36,118 @@ export async function onRequestGet(context: CfPagesContext): Promise<Response> {
     const categoryId = Number.isInteger(rawCat) && rawCat > 0 ? rawCat : null;
     const offset = (page - 1) * limit;
 
-    // Fetch categories gracefully (if categories table hasn't been migrated yet, fall back to [])
     let categories: CatalogCategory[] = [];
     let hasCategoriesSchema = true;
     try {
-      const catRows = await sql`
-        SELECT c.id::int AS id,
-               c.name,
-               COUNT(p.id)::int AS post_count
-        FROM categories c
-        LEFT JOIN posts p
-          ON p.category_id = c.id
-          OR (p.category_id IS NULL AND c.source_chat_id IS NOT NULL AND p.source_chat_id = c.source_chat_id)
-        GROUP BY c.id
-        ORDER BY c.name ASC
-      `;
-      categories = (catRows as Array<{ id: number; name: string; post_count: number }>).map(
-        (c) => ({
-          id: Number(c.id),
-          name: String(c.name),
-          postCount: Number(c.post_count || 0),
-        }),
-      );
+      const catRes = await db
+        .prepare(
+          `SELECT c.id AS id,
+                  c.name AS name,
+                  COUNT(p.id) AS post_count
+           FROM categories c
+           LEFT JOIN posts p
+             ON p.category_id = c.id
+             OR (p.category_id IS NULL AND c.source_chat_id IS NOT NULL AND p.source_chat_id = c.source_chat_id)
+           GROUP BY c.id
+           ORDER BY c.name ASC`,
+        )
+        .all<{ id: number; name: string; post_count: number }>();
+
+      categories = (catRes.results || []).map((c) => ({
+        id: Number(c.id),
+        name: String(c.name),
+        postCount: Number(c.post_count || 0),
+      }));
     } catch {
       hasCategoriesSchema = false;
       categories = [];
     }
 
-    let items: DbPostRecord[];
-    let total = 0;
+    const pattern = q ? `%${q.toLowerCase().replace(/[%_\\]/g, '\\$&')}%` : null;
 
-    const pattern = q ? `%${q.replace(/[%_\\]/g, '\\$&')}%` : null;
+    let total = 0;
+    let items: DbPostRecord[] = [];
 
     if (hasCategoriesSchema) {
-      if (categoryId && pattern) {
-        const [countRows, rows] = await Promise.all([
-          sql`
-            SELECT COUNT(*)::int AS total
-            FROM posts p
-            WHERE (
-              p.category_id = ${categoryId}
-              OR EXISTS (
-                SELECT 1 FROM categories fc
-                WHERE fc.id = ${categoryId}
-                  AND fc.source_chat_id IS NOT NULL
-                  AND fc.source_chat_id = p.source_chat_id
-              )
-            )
-            AND (p.title ILIKE ${pattern} ESCAPE '\' OR p.caption ILIKE ${pattern} ESCAPE '\')
-          `,
-          sql`
-            SELECT p.id, p.title, p.caption, p.thumbnail_file_id, p.thumbnail_url, p.video_link,
-                   p.source_chat_id::text, p.source_message_id::int, p.db_chat_id::text,
-                   p.db_message_id::int,
-                   COALESCE(p.category_id, c.id)::int AS category_id,
-                   c.name AS category_name,
-                   p.deliver_count, p.created_at
-            FROM posts p
-            LEFT JOIN categories c
-              ON c.id = p.category_id
-              OR (p.category_id IS NULL AND c.source_chat_id IS NOT NULL AND c.source_chat_id = p.source_chat_id)
-            WHERE (
-              p.category_id = ${categoryId}
-              OR EXISTS (
-                SELECT 1 FROM categories fc
-                WHERE fc.id = ${categoryId}
-                  AND fc.source_chat_id IS NOT NULL
-                  AND fc.source_chat_id = p.source_chat_id
-              )
-            )
-            AND (p.title ILIKE ${pattern} ESCAPE '\' OR p.caption ILIKE ${pattern} ESCAPE '\')
-            ORDER BY p.id DESC
-            LIMIT ${limit} OFFSET ${offset}
-          `,
-        ]);
-        total = Number((countRows[0] as { total?: number } | undefined)?.total || 0);
-        items = rows as DbPostRecord[];
-      } else if (categoryId) {
-        const [countRows, rows] = await Promise.all([
-          sql`
-            SELECT COUNT(*)::int AS total
-            FROM posts p
-            WHERE (
-              p.category_id = ${categoryId}
-              OR EXISTS (
-                SELECT 1 FROM categories fc
-                WHERE fc.id = ${categoryId}
-                  AND fc.source_chat_id IS NOT NULL
-                  AND fc.source_chat_id = p.source_chat_id
-              )
-            )
-          `,
-          sql`
-            SELECT p.id, p.title, p.caption, p.thumbnail_file_id, p.thumbnail_url, p.video_link,
-                   p.source_chat_id::text, p.source_message_id::int, p.db_chat_id::text,
-                   p.db_message_id::int,
-                   COALESCE(p.category_id, c.id)::int AS category_id,
-                   c.name AS category_name,
-                   p.deliver_count, p.created_at
-            FROM posts p
-            LEFT JOIN categories c
-              ON c.id = p.category_id
-              OR (p.category_id IS NULL AND c.source_chat_id IS NOT NULL AND c.source_chat_id = p.source_chat_id)
-            WHERE (
-              p.category_id = ${categoryId}
-              OR EXISTS (
-                SELECT 1 FROM categories fc
-                WHERE fc.id = ${categoryId}
-                  AND fc.source_chat_id IS NOT NULL
-                  AND fc.source_chat_id = p.source_chat_id
-              )
-            )
-            ORDER BY p.id DESC
-            LIMIT ${limit} OFFSET ${offset}
-          `,
-        ]);
-        total = Number((countRows[0] as { total?: number } | undefined)?.total || 0);
-        items = rows as DbPostRecord[];
-      } else if (pattern) {
-        const [countRows, rows] = await Promise.all([
-          sql`
-            SELECT COUNT(*)::int AS total
-            FROM posts p
-            WHERE p.title ILIKE ${pattern} ESCAPE '\' OR p.caption ILIKE ${pattern} ESCAPE '\'
-          `,
-          sql`
-            SELECT p.id, p.title, p.caption, p.thumbnail_file_id, p.thumbnail_url, p.video_link,
-                   p.source_chat_id::text, p.source_message_id::int, p.db_chat_id::text,
-                   p.db_message_id::int,
-                   COALESCE(p.category_id, c.id)::int AS category_id,
-                   c.name AS category_name,
-                   p.deliver_count, p.created_at
-            FROM posts p
-            LEFT JOIN categories c
-              ON c.id = p.category_id
-              OR (p.category_id IS NULL AND c.source_chat_id IS NOT NULL AND c.source_chat_id = p.source_chat_id)
-            WHERE p.title ILIKE ${pattern} ESCAPE '\' OR p.caption ILIKE ${pattern} ESCAPE '\'
-            ORDER BY p.id DESC
-            LIMIT ${limit} OFFSET ${offset}
-          `,
-        ]);
-        total = Number((countRows[0] as { total?: number } | undefined)?.total || 0);
-        items = rows as DbPostRecord[];
-      } else {
-        const [countRows, rows] = await Promise.all([
-          sql`SELECT COUNT(*)::int AS total FROM posts`,
-          sql`
-            SELECT p.id, p.title, p.caption, p.thumbnail_file_id, p.thumbnail_url, p.video_link,
-                   p.source_chat_id::text, p.source_message_id::int, p.db_chat_id::text,
-                   p.db_message_id::int,
-                   COALESCE(p.category_id, c.id)::int AS category_id,
-                   c.name AS category_name,
-                   p.deliver_count, p.created_at
-            FROM posts p
-            LEFT JOIN categories c
-              ON c.id = p.category_id
-              OR (p.category_id IS NULL AND c.source_chat_id IS NOT NULL AND c.source_chat_id = p.source_chat_id)
-            ORDER BY p.id DESC
-            LIMIT ${limit} OFFSET ${offset}
-          `,
-        ]);
-        total = Number((countRows[0] as { total?: number } | undefined)?.total || 0);
-        items = rows as DbPostRecord[];
+      const conditions: string[] = [];
+      const params: unknown[] = [];
+
+      if (categoryId) {
+        params.push(categoryId, categoryId);
+        conditions.push(
+          `(p.category_id = ? OR EXISTS (SELECT 1 FROM categories fc WHERE fc.id = ? AND fc.source_chat_id IS NOT NULL AND fc.source_chat_id = p.source_chat_id))`,
+        );
       }
+
+      if (pattern) {
+        params.push(pattern, pattern);
+        conditions.push(
+          `(LOWER(p.title) LIKE ? ESCAPE '\\' OR LOWER(p.caption) LIKE ? ESCAPE '\\')`,
+        );
+      }
+
+      const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+
+      const [countRow, rowsRes] = await Promise.all([
+        db
+          .prepare(`SELECT COUNT(*) AS total FROM posts p ${whereClause}`)
+          .bind(...params)
+          .first<{ total: number }>(),
+        db
+          .prepare(
+            `SELECT p.id, p.title, p.caption, p.thumbnail_file_id, p.thumbnail_url, p.video_link,
+                    p.filenext_file_id, p.source_chat_id, p.source_message_id, p.db_chat_id,
+                    p.db_message_id,
+                    COALESCE(p.category_id, c.id) AS category_id,
+                    c.name AS category_name,
+                    p.deliver_count, p.created_at
+             FROM posts p
+             LEFT JOIN categories c
+               ON c.id = p.category_id
+               OR (p.category_id IS NULL AND c.source_chat_id IS NOT NULL AND c.source_chat_id = p.source_chat_id)
+             ${whereClause}
+             ORDER BY p.id DESC
+             LIMIT ? OFFSET ?`,
+          )
+          .bind(...params, limit, offset)
+          .all<Record<string, unknown>>(),
+      ]);
+
+      total = Number(countRow?.total || 0);
+      items = (rowsRes.results || []).map(normalizePostRowCf);
     } else if (pattern) {
-      const [countRows, rows] = await Promise.all([
-        sql`
-          SELECT COUNT(*)::int AS total
-          FROM posts
-          WHERE title ILIKE ${pattern} ESCAPE '\' OR caption ILIKE ${pattern} ESCAPE '\'
-        `,
-        sql`
-          SELECT * FROM posts
-          WHERE title ILIKE ${pattern} ESCAPE '\' OR caption ILIKE ${pattern} ESCAPE '\'
-          ORDER BY id DESC
-          LIMIT ${limit} OFFSET ${offset}
-        `,
+      const [countRow, rowsRes] = await Promise.all([
+        db
+          .prepare(
+            `SELECT COUNT(*) AS total
+             FROM posts
+             WHERE LOWER(title) LIKE ? ESCAPE '\\' OR LOWER(caption) LIKE ? ESCAPE '\\'`,
+          )
+          .bind(pattern, pattern)
+          .first<{ total: number }>(),
+        db
+          .prepare(
+            `SELECT *
+             FROM posts
+             WHERE LOWER(title) LIKE ? ESCAPE '\\' OR LOWER(caption) LIKE ? ESCAPE '\\'
+             ORDER BY id DESC
+             LIMIT ? OFFSET ?`,
+          )
+          .bind(pattern, pattern, limit, offset)
+          .all<Record<string, unknown>>(),
       ]);
-      total = Number((countRows[0] as { total?: number } | undefined)?.total || 0);
-      items = rows as DbPostRecord[];
+      total = Number(countRow?.total || 0);
+      items = (rowsRes.results || []).map(normalizePostRowCf);
     } else {
-      const [countRows, rows] = await Promise.all([
-        sql`SELECT COUNT(*)::int AS total FROM posts`,
-        sql`
-          SELECT * FROM posts
-          ORDER BY id DESC
-          LIMIT ${limit} OFFSET ${offset}
-        `,
+      const [countRow, rowsRes] = await Promise.all([
+        db.prepare(`SELECT COUNT(*) AS total FROM posts`).first<{ total: number }>(),
+        db
+          .prepare(`SELECT * FROM posts ORDER BY id DESC LIMIT ? OFFSET ?`)
+          .bind(limit, offset)
+          .all<Record<string, unknown>>(),
       ]);
-      total = Number((countRows[0] as { total?: number } | undefined)?.total || 0);
-      items = rows as DbPostRecord[];
+      total = Number(countRow?.total || 0);
+      items = (rowsRes.results || []).map(normalizePostRowCf);
     }
 
     const botUsername = await ensureBotUsername(context.env);
